@@ -158,6 +158,52 @@ fn ones_complement_checksum(header: &[u8]) -> u16 {
     !(sum as u16)
 }
 
+/// What a received data packet's header says about its samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VitaDataHeader {
+    /// Sample count of the first sample.
+    pub ticks: u64,
+    /// Complex samples in the payload.
+    pub samples: usize,
+    pub end_of_burst: bool,
+}
+
+impl VitaDataHeader {
+    /// Sample count just past the packet's last sample.
+    pub fn end_ticks(&self) -> u64 {
+        self.ticks + self.samples as u64
+    }
+}
+
+/// Reads the 24-byte VITA header of a data packet in this profile: type 1 with
+/// a stream id, a class id, no integer timestamp and a sample-count TSF.
+/// Anything else, or a size that does not cover the header, is `None`.
+pub fn parse_vita_data_header(vita: &[u8], format: WireFormat) -> Option<VitaDataHeader> {
+    if vita.len() < VITA_HEADER_BYTES {
+        return None;
+    }
+    let word = |i: usize| u32::from_be_bytes(vita[i * 4..i * 4 + 4].try_into().unwrap());
+    let header = word(0);
+    if header >> VITA_PACKET_TYPE_SHIFT != VITA_PACKET_TYPE_DATA_WITH_STREAM_ID
+        || header & VITA_CLASS_ID_PRESENT == 0
+        || header & VITA_TIMESTAMP_FIELDS_MASK != VITA_TSF_SAMPLE_COUNT
+    {
+        return None;
+    }
+    let end_of_burst = header & VITA_TRAILER_PRESENT != 0;
+    let total = (header & VITA_PACKET_SIZE_MASK) as usize * 4;
+    let overhead = VITA_HEADER_BYTES + if end_of_burst { VITA_TRAILER_BYTES } else { 0 };
+    if total < overhead {
+        return None;
+    }
+    let ticks = (u64::from(word(4)) << 32) | u64::from(word(5));
+    Some(VitaDataHeader {
+        ticks,
+        samples: format.samples_in_payload(total - overhead),
+        end_of_burst,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,50 +288,4 @@ mod tests {
             "timestamp left to the packetizer"
         );
     }
-}
-
-/// What a received data packet's header says about its samples.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VitaDataHeader {
-    /// Sample count of the first sample.
-    pub ticks: u64,
-    /// Complex samples in the payload.
-    pub samples: usize,
-    pub end_of_burst: bool,
-}
-
-impl VitaDataHeader {
-    /// Sample count just past the packet's last sample.
-    pub fn end_ticks(&self) -> u64 {
-        self.ticks + self.samples as u64
-    }
-}
-
-/// Reads the 24-byte VITA header of a data packet in this profile: type 1 with
-/// a stream id, a class id, no integer timestamp and a sample-count TSF.
-/// Anything else, or a size that does not cover the header, is `None`.
-pub fn parse_vita_data_header(vita: &[u8], format: WireFormat) -> Option<VitaDataHeader> {
-    if vita.len() < VITA_HEADER_BYTES {
-        return None;
-    }
-    let word = |i: usize| u32::from_be_bytes(vita[i * 4..i * 4 + 4].try_into().unwrap());
-    let header = word(0);
-    if header >> VITA_PACKET_TYPE_SHIFT != VITA_PACKET_TYPE_DATA_WITH_STREAM_ID
-        || header & VITA_CLASS_ID_PRESENT == 0
-        || header & VITA_TIMESTAMP_FIELDS_MASK != VITA_TSF_SAMPLE_COUNT
-    {
-        return None;
-    }
-    let end_of_burst = header & VITA_TRAILER_PRESENT != 0;
-    let total = (header & VITA_PACKET_SIZE_MASK) as usize * 4;
-    let overhead = VITA_HEADER_BYTES + if end_of_burst { VITA_TRAILER_BYTES } else { 0 };
-    if total < overhead {
-        return None;
-    }
-    let ticks = (u64::from(word(4)) << 32) | u64::from(word(5));
-    Some(VitaDataHeader {
-        ticks,
-        samples: format.samples_in_payload(total - overhead),
-        end_of_burst,
-    })
 }

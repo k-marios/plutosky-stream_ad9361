@@ -6,6 +6,7 @@ tools/fake_daemon.py, like test_session_recovery.py.
 """
 
 import contextlib
+import ctypes
 import os
 import pathlib
 import shutil
@@ -178,6 +179,18 @@ def stream_defaults(device, direction):
     return {info.key: info.value for info in device.getStreamArgsInfo(direction, 0)}
 
 
+def native_format(soapy, device, direction):
+    # The Python call for this can't be used in SoapySDR 0.8, so this asks the C
+    # interface of the library that the bindings have loaded.
+    ask = ctypes.CDLL(soapy._SoapySDR.__file__).SoapySDRDevice_getNativeStreamFormat
+    ask.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_double)]
+    ask.restype = ctypes.c_char_p
+    full_scale = ctypes.c_double()
+    name = ask(int(device.this), direction, 0, ctypes.byref(full_scale))
+    return name.decode(), full_scale.value
+
+
 @pytest.mark.parametrize("wire,scale,native,full_scale,samples", [
     ("cs12", 16, "CS12", 2047, 481), ("cs8", 12, "CS8", 127, 722),
     ("bfp8", 12, "CS16", 2047, 688), ("bfp8", 16, "CS16", 32752, 688)])
@@ -192,12 +205,12 @@ def test_device_arguments_are_the_defaults_of_the_streams(tmp_path, wire, scale,
             assert (defaults["wire"], defaults["mtu"], defaults["rx_queue"]) == (wire, "1500", "77")
             # A client that takes the native format has to get one that goes with
             # the wire format. SoapyRemote would spoil CS8 when it transmits.
-            offered = device.getNativeStreamFormat(direction, 0)
+            offered = native_format(soapy, device, direction)
             if wire == "cs8" and direction == soapy.SOAPY_SDR_TX:
-                assert (offered.format, offered.fullScale) == ("CS16", 2047)
+                assert offered == ("CS16", 2047)
             else:
-                assert (offered.format, offered.fullScale) == (native, full_scale)
-            for stream_format in (offered.format, soapy.SOAPY_SDR_CF32):
+                assert offered == (native, full_scale)
+            for stream_format in (offered[0], soapy.SOAPY_SDR_CF32):
                 stream = device.setupStream(direction, stream_format, [0])
                 assert device.getStreamMTU(stream) == samples
                 device.closeStream(stream)
