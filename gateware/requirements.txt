@@ -1,0 +1,7 @@
+# Gateware toolchain for the plutosky-stream SoC. Create the venv with
+#   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+# LiteX and Migen are pinned to git commits because the PyPI releases lag.
+numpy==2.4.6
+pytest==9.1.1
+migen @ git+https://github.com/m-labs/migen.git@e19524c963a8342952840983047557707fbe0b6a
+litex @ git+https://github.com/enjoy-digital/litex.git@8bafc04e98d3a1342bf7a4f1576d4c5d8307bd49

@@ -1,0 +1,366 @@
+#!/bin/sh
+#
+# plutosky-stream: bring the data Ethernet port up and start the daemon under
+# a supervisor that restarts it if it exits abnormally.
+#
+# The supervisor restarts an abnormally exited daemon after a delay that starts
+# at 1 s and doubles with each fast failure (a run shorter than 30 s), up to
+# SUPERVISE_BACKOFF_MAX. It gives up after 5 consecutive fast failures, so with
+# the defaults it waits 1, 2, 4 and 8 s; a run of at least 30 s resets the
+# failure count and delay. SUPERVISE_MAX_FAILURES, SUPERVISE_BACKOFF_MAX
+# and SUPERVISE_STABLE_SECONDS override those limits from the environment or
+# the config file, the environment taking precedence. For tests, SUPERVISE_SLEEP
+# replaces the command that waits out the delay, and PLUTOSKY_PREFIX,
+# PLUTOSKY_CONFIG, PLUTOSKY_PIDFILE and PLUTOSKY_DHCP_PIDFILE override the paths.
+#
+# What the daemon prints goes to syslog under the tag plutosky-streamd, which the
+# vendor image keeps in /var/log/messages.
+#
+
+PREFIX=${PLUTOSKY_PREFIX:-/opt/plutosky}
+DAEMON=$PREFIX/daemon
+CONFIG=${PLUTOSKY_CONFIG:-$PREFIX/config}
+PIDFILE=${PLUTOSKY_PIDFILE:-/var/run/plutosky.pid}
+# Where ifup, which the vendor network script uses, has its DHCP client for eth0
+# write its pid.
+DHCP_PIDFILE=${PLUTOSKY_DHCP_PIDFILE:-/var/run/udhcpc.eth0.pid}
+# Absolute path to this script, for the supervisor that start launches.
+SELF=$0
+case "$SELF" in
+	/*) ;;
+	*) SELF=$(pwd)/$SELF ;;
+esac
+
+# Supervisor restart policy. The environment is captured before the config is
+# read so that environment overrides win over the config file.
+env_supervise_max_failures=${SUPERVISE_MAX_FAILURES-}
+env_supervise_backoff_max=${SUPERVISE_BACKOFF_MAX-}
+env_supervise_stable_seconds=${SUPERVISE_STABLE_SECONDS-}
+env_supervise_sleep=${SUPERVISE_SLEEP-}
+SUPERVISE_MAX_FAILURES=5
+SUPERVISE_BACKOFF_MAX=16
+SUPERVISE_STABLE_SECONDS=30
+SUPERVISE_SLEEP=sleep
+
+[ -r "$CONFIG" ] && . "$CONFIG"
+
+if [ -n "$env_supervise_max_failures" ]; then
+	SUPERVISE_MAX_FAILURES=$env_supervise_max_failures
+fi
+if [ -n "$env_supervise_backoff_max" ]; then
+	SUPERVISE_BACKOFF_MAX=$env_supervise_backoff_max
+fi
+if [ -n "$env_supervise_stable_seconds" ]; then
+	SUPERVISE_STABLE_SECONDS=$env_supervise_stable_seconds
+fi
+if [ -n "$env_supervise_sleep" ]; then
+	SUPERVISE_SLEEP=$env_supervise_sleep
+fi
+
+# The u-boot ipaddr_eth variable, which the stock config.txt sets, overrides
+# the configured default address.
+UBOOT_IPADDR=`fw_printenv -n ipaddr_eth 2> /dev/null`
+if [ -n "$UBOOT_IPADDR" ]; then
+	ETH_IPADDR=$UBOOT_IPADDR
+	ETH_NETMASK=`fw_printenv -n netmask_eth 2> /dev/null || echo $ETH_NETMASK`
+fi
+ETH_NETMASK=${ETH_NETMASK:-255.255.255.0}
+ETH_MTU=${ETH_MTU:-1500}
+
+# The vendor network script brings eth0 up with no broadcast address, and
+# ifconfig keeps it at 0.0.0.0 when given the same address again.
+broadcast_of() {
+	set -- `echo $1 $2 | tr . " "`
+	echo $(($1 | (255 - $5))).$(($2 | (255 - $6))).$(($3 | (255 - $7))).$(($4 | (255 - $8)))
+}
+
+# The vendor network script leaves a DHCP client running on eth0 unless U-Boot has
+# a static address for it. When that client next renews its lease it would replace
+# the address set here. On SIGTERM it gives the lease back and clears the address,
+# so the static address has to wait until it is gone.
+stop_dhcp_client() {
+	dhcp_pid=`cat "$DHCP_PIDFILE" 2> /dev/null`
+	[ -n "$dhcp_pid" ] || return 0
+	# The file can be left over, and its number in use by something else.
+	grep -q udhcpc "/proc/$dhcp_pid/cmdline" 2> /dev/null || return 0
+	kill "$dhcp_pid" 2> /dev/null
+	i=0
+	while kill -0 "$dhcp_pid" 2> /dev/null; do
+		if [ $i -ge 50 ]; then
+			kill -9 "$dhcp_pid" 2> /dev/null
+			break
+		fi
+		short_sleep
+		i=$((i + 1))
+	done
+}
+
+eth_up() {
+	# The GEM driver refuses an MTU change while the port is running, as the
+	# vendor network script leaves it. Setting the MTU it has always works.
+	if ! ifconfig eth0 mtu $ETH_MTU 2> /dev/null; then
+		stop_dhcp_client
+		ifconfig eth0 down 2> /dev/null
+		ifconfig eth0 mtu $ETH_MTU 2> /dev/null ||
+			echo "eth0 rejected mtu $ETH_MTU, leaving it alone"
+	fi
+	ifconfig eth0 up 2> /dev/null || return 1
+
+	if [ -n "$ETH_IPADDR" ]; then
+		stop_dhcp_client
+		ifconfig eth0 $ETH_IPADDR netmask $ETH_NETMASK \
+			broadcast `broadcast_of $ETH_IPADDR $ETH_NETMASK`
+	elif ! ifconfig eth0 | grep -q "inet addr"; then
+		# It would take over the pid file of one that has no address yet.
+		stop_dhcp_client
+		# It goes to the background once it has a lease, or after three tries, and
+		# renews the lease. The logger ends then.
+		udhcpc -i eth0 -b -t 3 -R -p "$DHCP_PIDFILE" 2>&1 | logger
+	fi
+}
+
+# Kernel threads have no command line, so the thread is found by its name.
+pump_priority() {
+	[ -n "$PUMP_PRIORITY" ] || return 0
+	for comm in /proc/[0-9]*/comm; do
+		[ "`cat $comm 2> /dev/null`" = gemslot-pump ] || continue
+		pid=${comm#/proc/}
+		chrt -f -p $PUMP_PRIORITY ${pid%/comm} > /dev/null ||
+			echo "gemslot-pump rejected priority $PUMP_PRIORITY"
+		return 0
+	done
+	echo "no gemslot-pump thread, its priority is unchanged"
+}
+
+# Sleep for 100 ms: the board's BusyBox has usleep, and hosts used for a smoke
+# test have a sleep that takes fractional seconds.
+short_sleep() {
+	usleep 100000 2> /dev/null || sleep 0.1 2> /dev/null || sleep 1
+}
+
+# Whole seconds since boot. The board has no battery-backed clock, so the wall
+# clock can step while the daemon runs, and a step is not run time.
+uptime_seconds() {
+	read -r uptime _ < /proc/uptime
+	echo "${uptime%.*}"
+}
+
+# Print the value $2 of setting $1 if it is a whole number the shell can count
+# with, and the default $3 otherwise.
+whole_number() {
+	case "$2" in
+		"" | *[!0-9]* | 0[0-9]* | ??????????*)
+			echo "plutosky-stream: $1='$2' is not a whole number below 10^9," \
+				"using $3" | logger 2> /dev/null
+			echo "$3"
+			;;
+		*)
+			echo "$2"
+			;;
+	esac
+}
+
+case "$1" in
+  start)
+	printf "Starting plutosky-stream: "
+	eth_up
+	pump_priority
+
+	if [ ! -c /dev/gemslot0 ]; then
+		echo "FAIL (no /dev/gemslot0, the slot fast path is not in this kernel)"
+		exit 0
+	fi
+
+	if [ ! -x $DAEMON ]; then
+		echo "OK (no daemon installed)"
+		exit 0
+	fi
+
+	# The pidfile names a supervisor running this script's `supervise` arm,
+	# which starts the daemon and restarts it if it exits abnormally.
+	start-stop-daemon -S -b -q -m -p $PIDFILE -x /bin/sh -- "$SELF" supervise
+	[ $? = 0 ] && echo "OK" || echo "FAIL"
+	;;
+  stop)
+	printf "Stopping plutosky-stream: "
+	stopped=1
+	# The pidfile names the supervisor (or, from an older image, the daemon).
+	if [ -r "$PIDFILE" ] && start-stop-daemon -K -t -q -p "$PIDFILE" 2> /dev/null; then
+		start-stop-daemon -K -q -p "$PIDFILE" 2> /dev/null
+		stopped=0
+	fi
+	# A daemon started without a supervisor (an older image, or a supervisor
+	# that was killed) is matched by its executable.
+	if start-stop-daemon -K -t -q -x "$DAEMON" 2> /dev/null; then
+		start-stop-daemon -K -q -x "$DAEMON" 2> /dev/null
+		stopped=0
+	fi
+	# The supervisor stops the daemon and exits only once it is gone, and the
+	# daemon handles SIGTERM by releasing the radio's slots, so wait for both
+	# before resorting to SIGKILL.
+	i=0
+	while [ "$stopped" = 0 ] && [ $i -lt 50 ]; do
+		if start-stop-daemon -K -t -q -p "$PIDFILE" 2> /dev/null ||
+			start-stop-daemon -K -t -q -x "$DAEMON" 2> /dev/null; then
+			short_sleep
+			i=$((i + 1))
+			continue
+		fi
+		break
+	done
+	if start-stop-daemon -K -t -q -p "$PIDFILE" 2> /dev/null; then
+		start-stop-daemon -K -q -s KILL -p "$PIDFILE" 2> /dev/null
+	fi
+	if start-stop-daemon -K -t -q -x "$DAEMON" 2> /dev/null; then
+		start-stop-daemon -K -q -s KILL -x "$DAEMON" 2> /dev/null
+	fi
+	rm -f "$PIDFILE"
+	[ "$stopped" = 0 ] && echo "OK" || echo "FAIL"
+	;;
+  restart|reload)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+  supervise)
+	# Started by `start` under the pidfile. Runs the daemon and restarts it
+	# after an abnormal exit. Consecutive fast failures are retried with an
+	# increasing delay until SUPERVISE_MAX_FAILURES is reached, at which point
+	# the supervisor gives up and exits non-zero. A run of at least
+	# SUPERVISE_STABLE_SECONDS resets the failure count and delay. The trap
+	# stops the daemon (or the back-off sleep) and the waits below reap it,
+	# so stop only has to wait for this process to exit.
+	SUPERVISE_MAX_FAILURES=$(whole_number SUPERVISE_MAX_FAILURES \
+		"$SUPERVISE_MAX_FAILURES" 5)
+	SUPERVISE_BACKOFF_MAX=$(whole_number SUPERVISE_BACKOFF_MAX \
+		"$SUPERVISE_BACKOFF_MAX" 16)
+	SUPERVISE_STABLE_SECONDS=$(whole_number SUPERVISE_STABLE_SECONDS \
+		"$SUPERVISE_STABLE_SECONDS" 30)
+
+	child=
+	sleep_pid=
+	stopping=0
+	failures=0
+	backoff=1
+	if [ "$backoff" -gt "$SUPERVISE_BACKOFF_MAX" ]; then
+		backoff=$SUPERVISE_BACKOFF_MAX
+	fi
+
+	on_stop() {
+		stopping=1
+		if [ -n "$child" ]; then
+			kill "$child" 2> /dev/null
+		fi
+		if [ -n "$sleep_pid" ]; then
+			kill "$sleep_pid" 2> /dev/null
+		fi
+	}
+	trap on_stop TERM INT
+
+	# Sleep between restarts without delaying a stop request: the sleep runs
+	# in the background so the trap can kill it and wait returns at once.
+	backoff_wait() {
+		[ "$stopping" = 0 ] || return 0
+		"$SUPERVISE_SLEEP" "$1" &
+		sleep_pid=$!
+		if [ "$stopping" != 0 ]; then
+			kill "$sleep_pid" 2> /dev/null
+		fi
+		wait "$sleep_pid" 2> /dev/null
+		sleep_pid=
+	}
+
+	# Start the daemon with its output going to syslog and leave its pid in
+	# child. start-stop-daemon -b has put this shell's own output on /dev/null.
+	# The logger ends with the daemon. If the logger dies first, the daemon's
+	# writes fail and it runs on, because nothing else keeps the pipe open.
+	start_daemon() {
+		log_pipe=$PIDFILE.log
+		rm -f "$log_pipe"
+		if ! mkfifo -m 600 "$log_pipe" 2> /dev/null; then
+			# shellcheck disable=SC2086
+			$DAEMON $DAEMON_OPTS &
+			child=$!
+			return
+		fi
+		# Opening one end waits for the other, except for reading and writing.
+		exec 3<> "$log_pipe"
+		exec 4< "$log_pipe" 5> "$log_pipe" 3>&-
+		rm -f "$log_pipe"
+		# From a shell of its own, as this one would keep a record of every
+		# logger it started.
+		(logger -t plutosky-streamd <&4 4<&- 5>&- &)
+		# A stop request that came before there was a pid to pass it on to.
+		if [ "$stopping" != 0 ]; then
+			exec 4<&- 5>&-
+			return
+		fi
+		# DAEMON_OPTS is a word list from the config file.
+		# shellcheck disable=SC2086
+		$DAEMON $DAEMON_OPTS >&5 2>&1 4<&- 5>&- &
+		child=$!
+		exec 4<&- 5>&-
+	}
+
+	while [ "$stopping" = 0 ]; do
+		started=$(uptime_seconds)
+		start_daemon
+		[ -n "$child" ] || break
+		# A stop request can arrive between the fork and the assignment.
+		if [ "$stopping" != 0 ]; then
+			kill "$child" 2> /dev/null
+		fi
+		wait "$child"
+		status=$?
+		if [ "$stopping" != 0 ]; then
+			# The trap signalled the daemon; wait for it to leave before
+			# exiting, as `stop` expects.
+			wait "$child" 2> /dev/null
+			child=
+			break
+		fi
+		child=
+		if [ "$status" = 0 ]; then
+			# A clean exit 0, such as a diagnostic run, ends supervision.
+			break
+		fi
+		ended=$(uptime_seconds)
+		runtime=$((ended - started))
+		if [ "$runtime" -ge "$SUPERVISE_STABLE_SECONDS" ]; then
+			# A long run earns a fresh failure count and delay.
+			failures=0
+			backoff=1
+			if [ "$backoff" -gt "$SUPERVISE_BACKOFF_MAX" ]; then
+				backoff=$SUPERVISE_BACKOFF_MAX
+			fi
+			delay=$backoff
+		else
+			failures=$((failures + 1))
+			if [ "$failures" -ge "$SUPERVISE_MAX_FAILURES" ]; then
+				msg="plutosky-stream: giving up after $failures consecutive fast failures"
+				msg="$msg (daemon exited with status $status after ${runtime}s;"
+				msg="$msg a run of ${SUPERVISE_STABLE_SECONDS}s or more resets the count)"
+				echo "$msg" | logger 2> /dev/null
+				echo "$msg" >&2
+				rm -f "$PIDFILE"
+				exit 1
+			fi
+			delay=$backoff
+			backoff=$((backoff * 2))
+			if [ "$backoff" -gt "$SUPERVISE_BACKOFF_MAX" ]; then
+				backoff=$SUPERVISE_BACKOFF_MAX
+			fi
+		fi
+		echo "plutosky-stream: daemon exited with status $status after ${runtime}s," \
+			"restarting in ${delay}s" | logger 2> /dev/null
+		backoff_wait "$delay"
+	done
+	rm -f "$PIDFILE"
+	exit 0
+	;;
+  *)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+esac
+
+exit $?

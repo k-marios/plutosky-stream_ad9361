@@ -1,0 +1,42 @@
+# plutosky-stream settings, read by /etc/init.d/S99plutosky.
+#
+# On the board, a change here lasts until the next start, because the root
+# filesystem is a RAM disk. For a permanent one, change this file in the source
+# code, in firmware/rootfs-overlay, and build the card's files again.
+# docs/install-sd.md explains both, and how to set an address without a build.
+#
+# ETH_IPADDR   default static address for eth0. The u-boot variable ipaddr_eth
+#              overrides it, with netmask_eth. Empty in both selects DHCP.
+# ETH_NETMASK  netmask that goes with ETH_IPADDR.
+# ETH_MTU      MTU for eth0. Only 1500, the default, is supported. The Ethernet
+#              controller takes frames of about 3980 bytes at most, and larger
+#              ones than 1518 have not been validated. A value that is too large
+#              cuts off SSH over eth0, so try one with USB or serial at hand.
+#              Another value than the port has takes eth0 down for a moment,
+#              which drops the routes over it, such as a default gateway.
+# DAEMON_OPTS  options of the daemon, listed in daemon/README.md. Add new ones to
+#              those below, which the daemon needs.
+# PUMP_PRIORITY  real-time FIFO priority, 1 to 98, of the kernel thread that
+#              hands received transmit frames to the FPGA. Empty leaves it at
+#              normal priority, where it can wait behind other tasks and a
+#              transmit packet close to its timestamp is dropped as late.
+# SUPERVISE_MAX_FAILURES  consecutive fast daemon failures (runs shorter
+#              than SUPERVISE_STABLE_SECONDS) before the supervisor gives up.
+#              Default 5.
+# SUPERVISE_BACKOFF_MAX  longest delay in seconds before restarting after a
+#              fast failure; it starts at 1 s and doubles. Default 16.
+# SUPERVISE_STABLE_SECONDS  a daemon run this long resets the failure count
+#              and restart delay. Default 30.
+#              These three take whole numbers; anything else is logged and
+#              replaced by the default.
+# SUPERVISE_SLEEP  command that waits out a restart delay, given the seconds as
+#              its argument. Default sleep; the tests replace it.
+
+ETH_IPADDR=192.168.200.10
+ETH_NETMASK=255.255.255.0
+ETH_MTU=1500
+# --chip selects the fitted RFIC: ad9361 (70 MHz-6 GHz, 56 MHz analog
+# bandwidth) or ad9363 (325 MHz-3.8 GHz, 20 MHz). It cannot be detected in
+# software, so use the model printed on the board.
+DAEMON_OPTS="--csr-json /opt/plutosky/csr.json --uio /dev/uio0 --chip ad9361"
+PUMP_PRIORITY=90

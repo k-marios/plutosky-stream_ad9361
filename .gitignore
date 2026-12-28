@@ -1,0 +1,32 @@
+# Build outputs
+build/
+out/
+gateware/build/
+gateware/build_artifacts/
+gateware/.venv/
+gateware/__pycache__/
+gateware/.pytest_cache/
+**/__pycache__/
+*.pyc
+daemon/target/
+soapy/build/
+firmware/build/
+firmware/kernel/build/
+firmware/kernel/out/
+.pytest_cache/
+.DS_Store
+
+# Firmware artifacts (published as release assets)
+*.bit
+*.bit.bin
+*.elf
+*.img
+*.bin
+*.zip
+*.log
+*.jou
+*.rpt
+
+# Core dumps (top level only)
+/core
+/core.[0-9]*

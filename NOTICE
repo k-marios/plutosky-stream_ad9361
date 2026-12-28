@@ -1,0 +1,200 @@
+plutosky-stream for AD9361
+==============================================================================
+
+plutosky-stream for AD9361 is licensed under Apache-2.0 (LICENSE), except for
+the parts by others that this file lists. Its source code is at
+https://github.com/k-marios/plutosky-stream_ad9361
+
+It is a fork of chrismoos/plutosky-stream (Apache-2.0) for the PlutoSky R1
+(Zynq-7020 / AD9361). It modifies and adds files throughout the daemon, the
+SoapySDR module, the gateware, the host tools, the firmware build and the
+documentation; those changes remain under Apache-2.0.
+
+This file has three parts:
+1. Parts of the source code under other licences
+2. The files for the SD card, and the source code of their GPL parts
+3. Notices
+
+The zip with the files for the SD card has this file in LICENSES.txt, together
+with the texts of Apache-2.0 (LICENSE) and GPL-2.0 (firmware/kernel/COPYING).
+
+
+1. Parts of the source code under other licences
+==============================================================================
+
+firmware/kernel/patches/
+firmware/kernel/tools/*.c
+  Linux kernel patches and test programs, under GPL-2.0-only
+  (firmware/kernel/COPYING). One header in the patch, gemslot.h, has the
+  exception for programs that use the kernel (Linux-syscall-note).
+
+firmware/kernel/dts/
+  Device-tree sources derived from the device tree on the board vendor's SD
+  card, which is built from Linux sources, under GPL-2.0
+  (firmware/kernel/COPYING).
+
+daemon/vendor/ad9361-noos/
+  Analog Devices no-OS AD9361 driver, from the copy LiteX-M2SDR includes
+  (commit 8c363ec6), with local modifications described in its README, under
+  the Analog Devices licence in each file header and in part 3.
+
+gateware/soc/cores/ad9361/
+  PHY, SPI and PRBS cores derived from LiteX-M2SDR
+  (https://github.com/enjoy-digital/litex_m2sdr, commit 8c363ec6), with local
+  modifications, under BSD-2-Clause. The text is in part 3.
+
+
+2. The files for the SD card, and the source code of their GPL parts
+==============================================================================
+
+U-Boot and the root file system are from the board vendor's release that
+firmware/upstream.lock names, a port of Analog Devices' PlutoSDR firmware
+v0.38. The vendor publishes its changes as one patch against the commits
+below:
+https://github.com/OpenSourceSDRLab/PlutoSky-R1/tree/v1.0/firmware/source
+
+BOOT.bin
+  - The bitstream of this project. It contains the cores from LiteX-M2SDR and
+    logic from LiteX (https://github.com/enjoy-digital/litex) and Migen
+    (https://github.com/m-labs/migen), at the commits in
+    gateware/requirements.txt, all under BSD-2-Clause (part 3).
+  - The first-stage boot loader (FSBL), unmodified from the vendor's release.
+    The vendor built it with Vitis 2022.2. Besides the board's settings,
+    ps7_init.c, which Xilinx's tools generate, it is zynq_fsbl from Xilinx's
+    embeddedsw, under the MIT licence (part 3):
+    https://github.com/Xilinx/embeddedsw/tree/xilinx_v2022.2/lib/sw_apps/zynq_fsbl
+  - U-Boot, unmodified from the vendor's release, under GPL-2.0. Source code,
+    with the vendor's patch:
+    https://github.com/analogdevicesinc/u-boot-xlnx
+    commit 90401ce9ce029e5563f4dface63914d42badf5bc
+
+uImage
+  The Linux kernel, under GPL-2.0-only. Source code, with
+  firmware/kernel/patches/0001-macb-gemslot.patch and the settings in
+  firmware/kernel/board.config; firmware/kernel/build.sh builds it:
+  https://github.com/analogdevicesinc/linux
+  commit e14e351533f934047ba0473e836e561682ec67fe
+
+devicetree.dtb
+  Built from firmware/kernel/dts/, under GPL-2.0.
+
+uEnv.txt
+  This project's settings for U-Boot (firmware/boot/uEnv.txt).
+
+uramdisk.image.gz
+  - The vendor's root file system, with BusyBox 1.36.1 and Dropbear 2022.83
+    under their own licences, many of them GPL-2.0. The image has the texts in
+    www/LICENSE.html, which a running board also shows at
+    http://192.168.200.10/LICENSE.html. firmware/scripts/build-rootfs.sh adds
+    the files below and turns off the vendor's iiod in etc/init.d/S23udc.
+    Source code, with the vendor's patch; Buildroot has the version and the
+    source address of each program and downloads it:
+    https://github.com/analogdevicesinc/buildroot
+    commit f70f4aff40bcc16e3d9a920984d034ad108f4993
+  - The daemon of this project, with its register map, settings and start
+    script. The daemon contains the Analog Devices driver (part 3), Rust
+    libraries under the MIT, Apache-2.0, BSD-3-Clause and Unlicense licences,
+    and the C library musl under the MIT licence. "make daemon" lists the
+    libraries with their notices in build/daemon-licenses.txt, which is also
+    in LICENSES.txt in the zip.
+  - gemslot_test, under GPL-2.0-only. Source code:
+    firmware/kernel/tools/gemslot_test.c and the build.sh next to it. It
+    contains the GNU C library of the ARM compiler, under LGPL-2.1-or-later,
+    whose text is in www/LICENSE.html too.
+
+
+3. Notices
+==============================================================================
+
+Analog Devices AD9361 no-OS driver
+------------------------------------------------------------------------------
+
+Copyright 2013(c) Analog Devices, Inc.
+Copyright 2014(c) Analog Devices, Inc.
+Copyright 2014-2015(c) Analog Devices, Inc.
+Copyright 2015(c) Analog Devices, Inc.
+
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+- Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+- Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+- Neither the name of Analog Devices, Inc. nor the names of its contributors
+  may be used to endorse or promote products derived from this software
+  without specific prior written permission.
+- The use of this software may or may not infringe the patent rights of one or
+  more patent holders. This license does not release you from the requirement
+  that you obtain separate licenses from these patent holders to use this
+  software.
+- Use of the software either in source or binary form, must be run on or
+  directly connected to an Analog Devices Inc. component.
+
+THIS SOFTWARE IS PROVIDED BY ANALOG DEVICES "AS IS" AND ANY EXPRESS OR IMPLIED
+WARRANTIES, INCLUDING, BUT NOT LIMITED TO, NON-INFRINGEMENT, MERCHANTABILITY
+AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL ANALOG
+DEVICES BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, INTELLECTUAL PROPERTY
+RIGHTS, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE,
+EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+LiteX-M2SDR, LiteX and Migen: BSD 2-Clause License
+------------------------------------------------------------------------------
+
+LiteX-M2SDR: Copyright (c) 2024-2026 Enjoy-Digital.
+LiteX: Copyright (C) 2012-2025 Enjoy-Digital & LiteX developers.
+MiSoC, in LiteX: Copyright (C) 2012-2015 Enjoy-Digital.
+MiSoC, in LiteX: Copyright (C) 2007-2015 M-Labs Ltd.
+Migen: Copyright (C) 2011-2020 M-Labs Limited.
+All rights reserved. The source files of LiteX and Migen name further authors.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Xilinx first-stage boot loader: MIT License
+------------------------------------------------------------------------------
+
+Copyright (c) 2012 - 2020 Xilinx, Inc. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

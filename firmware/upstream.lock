@@ -1,0 +1,17 @@
+# Pinned inputs for the full firmware build.
+# Vendor base: OpenSourceSDRLab/PlutoSky-R1 v1.0 (PlutoSDR firmware v0.38).
+VENDOR_RELEASE=v1.0
+VENDOR_SD_URL=https://github.com/OpenSourceSDRLab/PlutoSky-R1/releases/download/v1.0/PlutoSky-7020_SD-card-firmware_v0.38.zip
+VENDOR_SD_SHA256=76e39f675a47efa1fc34353ceb7a3ac5a1a974cc3acd5db22f28f94608b25588
+VENDOR_QSPI_URL=https://github.com/OpenSourceSDRLab/PlutoSky-R1/releases/download/v1.0/PlutoSky-7020_QSPI-flash-firmware_v0.38.zip
+VENDOR_QSPI_SHA256=1a1d11f1e235d2787f10f2c2f2b08638aedc7d1592ea6fcc7cb484500760637a
+
+# ADI Linux tree used by plutosdr-fw v0.38, sourced by firmware/kernel/build.sh.
+LINUX_REMOTE=https://github.com/analogdevicesinc/linux.git
+LINUX_SHA=e14e351533f934047ba0473e836e561682ec67fe
+
+# The vendor release provides fsbl.elf and uramdisk.image.gz, but not a
+# standalone u-boot.elf. fetch-vendor.sh extracts U-Boot from the vendor SD
+# BOOT.bin by its 0x04000000 load address and wraps it in an ELF32 executable.
+# Set VENDOR_UBOOT=<path> to use a standalone u-boot.elf instead; see
+# firmware/README.md.

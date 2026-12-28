@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A runner may be a container without sudo, Rust or build tools, so each job
+# installs what it needs.
+
+jobs:
+  daemon:
+    name: Daemon
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install build tools
+        run: |
+          SUDO=$(command -v sudo || true)
+          $SUDO apt-get update
+          $SUDO apt-get install -y build-essential curl
+      - name: Install Rust
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - name: Format
+        working-directory: daemon
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        working-directory: daemon
+        run: cargo clippy --release --all-targets -- -D warnings
+      - name: Clippy without the radio driver
+        working-directory: daemon
+        run: cargo clippy --release --all-targets --no-default-features -- -D warnings
+      - name: Test
+        working-directory: daemon
+        run: cargo test --release
+      - name: Minimum supported Rust version
+        working-directory: daemon
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          cargo +1.88.0 test --release
+
+  soapy:
+    name: SoapySDR module and tools
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install dependencies
+        run: |
+          SUDO=$(command -v sudo || true)
+          $SUDO apt-get update
+          $SUDO apt-get install -y build-essential cmake curl libsoapysdr-dev python3-soapysdr \
+            libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc \
+            python3-grpcio python3-protobuf python3-numpy python3-pytest
+      - name: Build
+        run: |
+          cmake -S soapy -B soapy/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build soapy/build --parallel
+      - name: Module tests
+        run: ctest --test-dir soapy/build --output-on-failure
+      - name: Install Rust for the host daemon
+        run: |
+          if ! command -v rustup > /dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build the host daemon
+        working-directory: daemon
+        run: cargo build --release --locked
+      - name: Module lifecycle tests
+        env:
+          SOAPY_SDR_PLUGIN_PATH: ${{ github.workspace }}/soapy/build
+          SOAPY_SDR_ROOT: ${{ github.workspace }}/soapy/build
+        run: |
+          python3 -m pytest soapy/tests/test_session_recovery.py soapy/tests/test_rx_source_filter.py \
+            soapy/tests/test_setup_cleanup.py soapy/tests/test_probe_args.py \
+            soapy/tests/test_device_open.py soapy/tests/test_stream_losses.py -q
+          python3 soapy/tests/test_tx_lifecycle.py
+      - name: Host tools tests
+        run: python3 -m pytest tools/tests -q
+
+  csr-fixture:
+    name: Gateware CSR fixture
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install LiteX
+        run: |
+          SUDO=$(command -v sudo || true)
+          $SUDO apt-get update
+          $SUDO apt-get install -y git python3 python3-venv
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -r gateware/requirements.txt
+      - name: Regenerate and compare the daemon contract fixture
+        run: |
+          LITEX_VENV="$RUNNER_TEMP/venv" CSR_FIXTURE_BUILD_DIR="$RUNNER_TEMP/csr" \
+            firmware/scripts/gen-csr-fixture.sh
+          git diff --exit-code -- daemon/tests/fixtures/gateware_csr.json
+
+  # The simulations take tens of minutes, so they run only when started by hand.
+  gateware:
+    name: Gateware
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install dependencies
+        run: |
+          SUDO=$(command -v sudo || true)
+          $SUDO apt-get update
+          $SUDO apt-get install -y git iverilog python3 python3-venv
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -r gateware/requirements.txt
+      - name: Simulations
+        working-directory: gateware
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q -m "not slow"
+
+  kernel:
+    name: Kernel slot library
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install build tools
+        run: |
+          SUDO=$(command -v sudo || true)
+          $SUDO apt-get update
+          $SUDO apt-get install -y build-essential device-tree-compiler git
+      - name: Host classifier and ring tests
+        run: firmware/kernel/tools/test-host.sh
+      - name: Host classifier and ring tests under sanitizers
+        run: EXTRA_CFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all" firmware/kernel/tools/test-host.sh
+      - name: Device trees compile
+        run: |
+          dtc -I dts -O dtb -o /tmp/devicetree.dtb firmware/kernel/dts/plutosky-stream.dts
+          dtc -I dts -O dtb -o /tmp/devicetree-split.dtb firmware/kernel/dts/plutosky-stream-split.dts
