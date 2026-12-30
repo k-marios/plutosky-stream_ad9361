@@ -140,8 +140,8 @@ builds `BOOT.bin`. `KERNEL_DTB` in `firmware/build.conf` names the device tree t
 the card. [security.md](security.md#build-time-options) describes how to set another
 password or an SSH key in this step.
 
-`make release` creates `build/release/plutosky-regular.zip`; `SD_NAME` in
-`firmware/build.conf` sets the name. The zip has the card's files with `SHA256SUMS`, a
+`make release` creates the card zip in `build/release/`; `SD_NAME` in
+`firmware/build.conf` sets its name. The zip has the card's files with `SHA256SUMS`, a
 `README.txt` that says how to put them on a card and which commit they were built from, and
 `LICENSES.txt` with all licences and notices: `NOTICE`, which says where the source code
 of the GPL parts is, the texts of Apache-2.0 and GPL-2.0, and the licences of the

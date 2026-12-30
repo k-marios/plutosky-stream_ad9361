@@ -36,7 +36,7 @@ dummy load or an attenuator for each of the two transmit ports.
 
 1. **Protect the transmit ports.** Fit the dummy loads or attenuators first. The board
    sends a test tone there each time it starts.
-2. **Write the card.** Take `plutosky-regular.zip` from the
+2. **Write the card.** Take the card zip from the newest release on the
    [release page](https://github.com/k-marios/plutosky-stream_ad9361/releases), or
    [build it](#building-the-card-yourself), and put it on the card as
    [docs/install-sd.md](docs/install-sd.md) describes.
@@ -102,7 +102,7 @@ make firmware
 make release
 ```
 
-The result is `build/release/plutosky-regular.zip`.
+The result is the card zip in `build/release/`.
 
 ## Tests
 

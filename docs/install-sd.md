@@ -1,7 +1,7 @@
 # Installing the SD card
 
 The [release page](https://github.com/k-marios/plutosky-stream_ad9361/releases) has the
-card's files as a zip, `plutosky-regular.zip`. To build it yourself, follow
+card's files as a zip, the card zip. To build it yourself, follow
 [build.md](build.md); `make release` puts it into `build/release/`.
 
 ## Before the first start
@@ -13,11 +13,10 @@ the board that controls the radio.
 
 ## Write the card
 
-1. Unpack the zip and check the files:
+1. Unpack the card zip. Open a terminal in the unpacked folder, the one with
+   `SHA256SUMS` in it, and check the files:
 
    ```sh
-   unzip plutosky-regular.zip
-   cd plutosky-regular
    sha256sum -c SHA256SUMS
    ```
 
