@@ -69,9 +69,16 @@ the board that controls the radio.
 
 ## First start
 
-1. With the board switched off, insert the card, set the boot switch to SD card
-   and connect Ethernet. Then switch it on.
-2. Give the computer's Ethernet port an address in the board's network, such as
+1. Unplug all USB cables from the board. It has no power switch, so this is how to
+   switch it off.
+2. Insert the card. The slot is on the other side of the board, behind the USB port
+   marked DEBUG.
+3. Set both of the small switches marked BOOT to off, away from the word ON. The board
+   then starts from the card. In the vendor's case, open the case to reach them.
+4. Connect Ethernet. Then connect the port marked DEBUG or the one marked USB2.0 to a
+   computer or a USB power supply with a USB-C cable. Either port gives the board its
+   power, and it starts.
+5. Give the computer's Ethernet port an address in the board's network, such as
    `192.168.200.2` with the netmask `255.255.255.0`. The board has
    `192.168.200.10`. With NetworkManager, as on Ubuntu Desktop, replace `eth0` with the
    name that `ip link` shows for the port:
@@ -83,7 +90,7 @@ the board that controls the radio.
    ```
 
    `sudo nmcli connection delete plutosky` removes the setting again.
-3. Log in as `root` with the vendor's default password `analog`:
+6. Log in as `root` with the vendor's default password `analog`:
 
    ```sh
    ssh root@192.168.200.10
@@ -96,7 +103,7 @@ the board that controls the radio.
 
    The board makes new SSH host keys at every start, so `ssh` warns of a changed
    key the next time. `ssh-keygen -R 192.168.200.10` forgets the old one.
-4. See in the log on the board that the daemon is ready:
+7. See in the log on the board that the daemon is ready:
 
    ```sh
    grep plutosky /var/log/messages
@@ -104,7 +111,7 @@ the board that controls the radio.
 
    After some seconds it shows a line with `plutosky-stream 0.1.0 up:` and one with
    `control service on 0.0.0.0:30000`. If it does not, see [Read the log](#read-the-log).
-5. Build and install the SoapySDR module on the computer, as the
+8. Build and install the SoapySDR module on the computer, as the
    [README](../README.md#soapysdr-module) describes, and look for the board:
 
    ```sh
@@ -118,19 +125,21 @@ the board that controls the radio.
 
 ## If the board does not answer
 
-- Connect a USB cable to the port marked DEBUG. The computer gets two serial ports
+- Connect the port marked DEBUG to the computer. The computer gets two serial ports
   from it, such as `ttyUSB0` and `ttyUSB1`, which `sudo dmesg | tail` shows. The
   second one is the serial console, at 115200 baud with 8 data bits, no parity and
   1 stop bit. `sudo screen /dev/ttyUSB1 115200` opens it (package `screen`). It
   shows the start from U-Boot on and takes the same login.
 - If the U-Boot variable `ipaddr_eth` is set in the board's flash memory, the
   board has that address instead. `fw_printenv ipaddr_eth` shows it.
-- The USB port marked OTG is a network adapter with the board at `192.168.2.1`,
-  where SSH works too.
-- With nothing on the serial console, check the boot switch, that the card is
-  FAT32, and that `BOOT.bin` is at its top level.
-- To go back to the firmware in the board's flash memory, switch the board off
-  and set the boot switch back.
+- The port marked USB2.0, or USB on the vendor's case, is a network adapter with the
+  board at `192.168.2.1`, where SSH works too.
+- With nothing on the serial console, check that both BOOT switches are off, that the
+  card is FAT32, and that `BOOT.bin` is at its top level.
+- To go back to the firmware in the board's flash memory, unplug all USB cables, set
+  BOOT switch 1 to on and leave 2 off.
+
+[board.md](board.md#ports-and-switches) shows and lists all ports, switches and lights.
 
 ## Change the settings
 

@@ -31,11 +31,11 @@ variant of the board.
 
 ## Quick start
 
-You need the board, a microSD card, a Linux computer with a Gigabit Ethernet port, and a
-dummy load or an attenuator for each of the two transmit ports.
+You need the board, a USB-C cable for its power, a microSD card, a Linux computer with a
+Gigabit Ethernet port, and a dummy load or an attenuator for each of the two transmit ports.
 
-1. **Protect the transmit ports.** Fit the dummy loads or attenuators first. The board
-   sends a test tone there each time it starts.
+1. **Protect the transmit ports.** Fit the dummy loads or attenuators to TX1 and TX2 first.
+   The board sends a test tone there each time it starts.
 2. **Write the card.** Take the card zip from the newest release on the
    [release page](https://github.com/k-marios/plutosky-stream_ad9361/releases), or
    [build it](#building-the-card-yourself), and put it on the card as
@@ -117,7 +117,7 @@ a board. [tools/README.md](tools/README.md#tests) has the Python tests, and
 | [SD card](docs/install-sd.md) | Writing the card, first start, address, settings, log |
 | [SoapySDR module](docs/soapy-usage.md) | Using the board from a program |
 | [Security](docs/security.md) | Who can reach the board, and how to restrict it |
-| [Board notes](docs/board.md) | Transmit ports and amplifiers, Ethernet |
+| [Board notes](docs/board.md) | Photo of the board, ports and switches, transmit amplifiers, Ethernet |
 | [Building](docs/build.md) | What the build needs, and its steps |
 | [Tools](tools/README.md) | Tests and measurements, a stand-in for the board |
 

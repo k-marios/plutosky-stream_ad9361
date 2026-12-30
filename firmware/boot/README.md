@@ -3,7 +3,7 @@
 `BOOT.bin` holds the first-stage boot loader (FSBL), the bitstream and U-Boot.
 `scripts/build-boot.sh` makes it with `bootgen` from Vivado, as part of `make firmware`.
 
-When the board is switched on, the FSBL loads the bitstream into the FPGA and starts U-Boot.
+When the board gets power, the FSBL loads the bitstream into the FPGA and starts U-Boot.
 Linux does not load a bitstream afterwards, so a new one always needs a new `BOOT.bin`.
 
 U-Boot takes the kernel, the device tree and the ramdisk from the card. `uEnv.txt` has its

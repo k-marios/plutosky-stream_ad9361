@@ -9,7 +9,7 @@
 | [install-sd.md](install-sd.md) | Writing the SD card, first start, address, settings, log |
 | [soapy-usage.md](soapy-usage.md) | The SoapySDR module: first program, rates, gain, transmit, troubleshooting |
 | [security.md](security.md) | Who can reach the board, and how to restrict it |
-| [board.md](board.md) | Transmit ports and amplifiers, Ethernet |
+| [board.md](board.md) | Photo of the board, ports and switches, transmit amplifiers, Ethernet |
 
 ## Building and testing
 

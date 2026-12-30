@@ -65,7 +65,7 @@ make firmware
 ```
 
 You can then log in only on a serial port: the console on the USB port marked
-DEBUG, or the one that the USB port marked OTG gives the computer. Both need the
+DEBUG, or the one that the USB port marked USB2.0 gives the computer. Both need the
 password, and a card built with `SSH_AUTHORIZED_KEYS` alone has none, so set
 `ROOT_PASSWORD_HASH` too. `netstat -ltn` on the board shows whether something
 still listens on port 22.
@@ -201,7 +201,7 @@ vendor services remain:
   mDNS.
 - **USB mass storage** (`/etc/init.d/S45msd`) exposes the vendor update image
   and files to a USB host, and the vendor update flow can write boot images.
-  Connect the USB port only to trusted hosts, or [disable the
+  Connect the port marked USB2.0 only to trusted hosts, or [disable the
   service](#disabling-ssh-and-other-services).
 - **USB gadget networking** (RNDIS/ECM through `S23udc` and `S40network`)
   creates another network interface. The daemon binds all interfaces by
@@ -213,7 +213,7 @@ vendor services remain:
   Block the port if you do not use it, or
   [build the card's files without it](#disabling-ssh-and-other-services).
 - **Serial login**: `/etc/inittab` offers the same root login on the serial
-  console (the USB port marked DEBUG) and on the USB port marked OTG
+  console (the USB port marked DEBUG) and on the USB port marked USB2.0
   (`ttyGS0`).
 - **`/etc/init.d/S98autostart`** sources `/mnt/jffs2/autorun.sh` from QSPI flash
   at boot as root. Anything that can write that flash, including a prepared

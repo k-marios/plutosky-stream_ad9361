@@ -9,8 +9,12 @@ PUT IT ON A CARD
    many systems choose for cards larger than 32 GB.
 2. Copy the files of this folder to the top level of the card, not the folder
    itself. To check them first, run "sha256sum -c SHA256SUMS" here.
-3. Eject the card. With the board switched off, insert it and set the boot
-   switch to SD card. Connect Ethernet and switch the board on.
+3. Eject the card. Unplug all USB cables from the board, which has no power
+   switch. Insert the card into the slot behind the DEBUG port, on the other
+   side of the board.
+4. Set both of the small switches marked BOOT to off, away from the word ON.
+5. Connect Ethernet, then a USB-C cable to the DEBUG or the USB2.0 port. Either
+   gives the board its power, and the board starts.
 
 CONNECT
 The board has the address 192.168.200.10. Give the computer's Ethernet port
