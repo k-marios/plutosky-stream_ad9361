@@ -1,1 +1,16 @@
+# U-Boot reads this file after the settings in the board's flash memory, which another
+# firmware may have changed. Nothing here is saved there. Keep Unix line ends (LF).
+
+# Some firmware replaces this line with its own. The kernel adds the last part itself.
 bootargs=console=ttyPS0,115200 maxcpus=2 rootfstype=ramfs root=/dev/ram0 rw clk_ignore_unused uio_pdrv_genirq.of_id=generic-uio
+# The names of the files on this card
+kernel_image=uImage
+devicetree_image=devicetree.dtb
+ramdisk_image=uramdisk.image.gz
+# An empty value removes a setting: no root file system on a second partition of the
+# card, and no command of another firmware before the start.
+mode_rootfs=
+uenvcmd=
+# Some firmware ends this command with saveenv, which writes all settings to the flash
+# memory at every start. Losing power during that can destroy them.
+adi_loadvals=true

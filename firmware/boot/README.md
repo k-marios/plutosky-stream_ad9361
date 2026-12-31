@@ -6,8 +6,12 @@
 When the board gets power, the FSBL loads the bitstream into the FPGA and starts U-Boot.
 Linux does not load a bitstream afterwards, so a new one always needs a new `BOOT.bin`.
 
-U-Boot takes the kernel, the device tree and the ramdisk from the card. `uEnv.txt` has its
-settings.
+U-Boot takes the kernel, the device tree and the ramdisk from the card. It first reads the
+settings saved in the board's flash memory, or uses its built-in ones if there are none, and
+then `uEnv.txt` from the card. Another firmware may have left settings in the flash memory
+that do not suit this card. `uEnv.txt` therefore sets the names of the card's files and makes
+the board start from the ramdisk. It also replaces a command with which some firmware saves
+all settings to the flash memory at every start.
 
 `bootgen.bif` names the parts. To make the image by hand, put `fsbl.elf`,
 `plutosky_stream.bit` and `u-boot.elf` into one directory with it. The first and the last are

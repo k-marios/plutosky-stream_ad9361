@@ -666,6 +666,33 @@ def test_rootfs_modes_do_not_depend_on_the_umask_of_the_checkout(tmp_path, umask
         "opt": "drwxr-xr-x", "opt/plutosky": "drwxr-xr-x", "opt/plutosky/config": "-rw-r--r--"}
 
 
+def test_card_settings_do_not_depend_on_those_in_the_flash():
+    with open(os.path.join(ROOT, "firmware", "boot", "uEnv.txt"), "rb") as f:
+        text = f.read().decode("ascii")
+    assert text.endswith("\n") and "\r" not in text
+    lines = [line for line in text.splitlines() if line and not line.startswith("#")]
+    settings = dict(line.split("=", 1) for line in lines)
+    assert len(settings) == len(lines)
+    bootargs = settings.pop("bootargs").split()
+    assert {"console=ttyPS0,115200", "root=/dev/ram0",
+            "uio_pdrv_genirq.of_id=generic-uio"} <= set(bootargs)
+    assert settings == {
+        # Another firmware can have saved other names, such as uramdisk.image.xz.
+        "kernel_image": "uImage",
+        "devicetree_image": "devicetree.dtb",
+        "ramdisk_image": "uramdisk.image.gz",
+        # An empty value removes the variable. With "kuiper" in mode_rootfs there would
+        # be no ramdisk, and U-Boot would run a saved uenvcmd before the start.
+        "mode_rootfs": "",
+        "uenvcmd": "",
+        # The saved command can end with saveenv, which writes the flash at every start.
+        "adi_loadvals": "true"}
+    with open(os.path.join(SCRIPTS, "make-release.sh")) as f:
+        card = re.search(r"^card=\((.*)\)$", f.read(), re.MULTILINE).group(1).split()
+    names = [value for key, value in settings.items() if key.endswith("_image")]
+    assert sorted(names + ["BOOT.bin", "uEnv.txt"]) == sorted(card)
+
+
 def test_release_zip_has_the_card_files_and_a_guide(tmp_path):
     # The tree is inside a repository that is not its own.
     tree = tmp_path / "tree"
