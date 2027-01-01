@@ -5,9 +5,8 @@ capture  records a stream to <prefix>.sc16 (interleaved int16 I/Q) with the
          per-packet UHD metadata in <prefix>.json: every recv's tick, sample
          count, error code and time in ns, plus the wall-clock time of the
          first and last recv, so the sample rate can be checked against the
-         host clock. The receive gain is the one the board has, by its
-         automatic gain control or as an earlier client left it, because UHD
-         cannot set it.
+         host clock. Without --gain the receive gain stays as the board has
+         it, by its automatic gain control or as an earlier client left it.
 check    reads <prefix>.json and reports timestamp continuity, gaps, the rate
          derived from ticks versus wall time, and a timed start's accuracy.
 analyze  reads <prefix>.sc16 and reports the spectrum occupancy, the DC offset
@@ -91,7 +90,10 @@ def parse_args():
                      help="frequency in Hz (default 751e6)")
     cap.add_argument("--seconds", type=float, default=2.0,
                      help="length of the capture (default 2)")
-    cap.add_argument("--wire", default="cs12", help="plutosky wire format stream argument")
+    cap.add_argument("--gain", type=float, default=None,
+                     help="receive gain in dB, which ends automatic gain control (default: leave it)")
+    cap.add_argument("--wire", default=None,
+                     help="wire format, as a stream argument (default: the one in --args, or cs12)")
     cap.add_argument("--start-in", type=float, default=None,
                      help="issue a timed start this many seconds ahead")
     cap.add_argument("--keep", type=float, default=None,
@@ -128,13 +130,16 @@ def capture(options):
     usrp = uhd.usrp.MultiUSRP(options.args)
     usrp.set_rx_rate(options.rate)
     usrp.set_rx_freq(uhd.types.TuneRequest(options.freq), 0)
+    if options.gain is not None:
+        usrp.set_rx_gain(options.gain, 0)
     rate = usrp.get_rx_rate()
     freq = usrp.get_rx_freq(0)
-    print(f"rate {rate:.0f} freq {freq:.0f}", flush=True)
+    print(f"rate {rate:.0f} freq {freq:.0f} gain {usrp.get_rx_gain(0):.0f}", flush=True)
 
     stream_args = uhd.usrp.StreamArgs("sc16", "sc16")
     stream_args.channels = [0]
-    stream_args.args = uhd.types.DeviceAddr(f"wire={options.wire}")
+    if options.wire is not None:
+        stream_args.args = uhd.types.DeviceAddr(f"wire={options.wire}")
     rx = usrp.get_rx_stream(stream_args)
     spb = rx.get_max_num_samps()
     per_recv = spb * 64

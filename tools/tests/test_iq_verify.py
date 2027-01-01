@@ -236,12 +236,3 @@ def test_a_dc_offset_is_no_correlation_of_i_and_q(analyze):
     # A real one still shows.
     text = analyze(iq + 1j * 0.5 * iq.real)
     assert float(re.search(r"I/Q correlation ([+-][\d.]+)", text).group(1)) > 0.3
-
-
-def test_the_capture_offers_no_gain_that_it_cannot_set(monkeypatch, capsys):
-    monkeypatch.setattr("sys.argv", ["iq_verify.py", "capture", "--args", "type=soapy",
-                                     "--gain", "40", "capture"])
-    with pytest.raises(SystemExit) as error:
-        iq_verify.main()
-    assert error.value.code == 2
-    assert "--gain" in capsys.readouterr().err

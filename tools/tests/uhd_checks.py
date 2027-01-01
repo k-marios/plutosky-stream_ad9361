@@ -22,6 +22,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import control  # noqa: E402
 
 RATE_HZ = 5e6
+# The simulated board checks every sample in Python. A slow computer falls behind at
+# RATE_HZ, and then samples do not play in time.
+SLOW_RATE_HZ = 1e6
 # The interface rate osmo-trx sets on a B200.
 MASTER_CLOCK_HZ = 26e6
 FREQUENCY_HZ = 1e9
@@ -42,6 +45,13 @@ ASYNC_WAIT_S = 2.0
 ASYNC_POLL_S = 0.1
 SEND_TIMEOUT_S = 1.0
 COMMAND_TIME_S = 100.0
+LO_OFFSET_HZ = 2e6
+BANDWIDTH_ABOVE_RANGE_HZ = 100e6
+TX_GAIN_DB = 40.0
+RX_GAIN_DB = 30.0
+# The end of a burst that is sent this long after its last sample has played.
+END_LATE_S = 0.1
+RECEIVE_BEFORE_STOP_S = 0.1
 CHECKSUM_MULTIPLIER = 31
 CHECKSUM_MASK = 0xFFFFFFFF
 SAMPLE_MASK = 0xFFFF
@@ -54,16 +64,21 @@ def tone(ticks):
     return np.round(np.cos(phase) * TONE_SCALE) + 1j * np.round(np.sin(phase) * TONE_SCALE)
 
 
-def open_usrp(args):
+def open_usrp(args, rate_hz=RATE_HZ):
     usrp = uhd.usrp.MultiUSRP(args)
-    usrp.set_rx_rate(RATE_HZ)
-    usrp.set_tx_rate(RATE_HZ)
+    usrp.set_rx_rate(rate_hz)
+    usrp.set_tx_rate(rate_hz)
     return usrp
 
 
 def set_master_clock(usrp):
     usrp.set_master_clock_rate(MASTER_CLOCK_HZ)
     return [usrp.get_master_clock_rate(), usrp.get_rx_rate()]
+
+
+def gain_range(usrp, direction):
+    found = getattr(usrp, "get_%s_gain_range" % direction)(0)
+    return [found.start(), found.stop(), found.step()]
 
 
 def probe(args):
@@ -82,6 +97,7 @@ def probe(args):
         freq_range = getattr(usrp, "get_%s_freq_range" % direction)(0)
         result[name] = {
             "gain_names": list(getattr(usrp, "get_%s_gain_names" % direction)(0)),
+            "gain_range": gain_range(usrp, direction),
             "freq_range": [freq_range.start(), freq_range.stop()],
             "antennas": list(getattr(usrp, "get_%s_antennas" % direction)(0)),
             "sensors": list(getattr(usrp, "get_%s_sensor_names" % direction)(0)),
@@ -97,6 +113,69 @@ def probe(args):
     usrp.clear_command_time()
     result["time_after_command_time"] = usrp.get_time_now().get_real_secs()
     return result
+
+
+def controls(args, addr, port):
+    """Sets everything a program usually does and asks the board what came of it."""
+    result = {}
+    usrp = open_usrp(args)
+    with control.ControlClient(addr, port) as client:
+        client.request("set_gain_mode", dir="rx", chan=0, mode="slow_attack")
+        usrp.set_tx_gain(TX_GAIN_DB, 0)
+        usrp.set_rx_gain(RX_GAIN_DB, 0)
+        result["gains"] = [usrp.get_rx_gain(0), usrp.get_tx_gain(0)]
+        result["rx_gain"] = client.request("get_gain", dir="rx", chan=0)["db"]
+        result["rx_gain_mode"] = client.request("get_gain_mode", dir="rx", chan=0)["mode"]
+        usrp.set_rx_agc(True, 0)
+        result["agc_mode"] = client.request("get_gain_mode", dir="rx", chan=0)["mode"]
+        usrp.set_rx_agc(False, 0)
+
+        tx = usrp.get_tx_stream(uhd.usrp.StreamArgs("fc32", "sc16"))
+        tx.send(np.zeros((1, 1000), dtype=np.complex64), uhd.types.TXMetadata(), SEND_TIMEOUT_S)
+        result["tx_gain"] = client.request("get_gain", dir="tx", chan=0)["db"]
+        del tx
+
+        for direction in ("rx", "tx"):
+            for antenna in ("RX2", "TX/RX"):
+                getattr(usrp, "set_%s_antenna" % direction)(antenna, 0)
+            getattr(usrp, "set_%s_bandwidth" % direction)(BANDWIDTH_ABOVE_RANGE_HZ, 0)
+            getattr(usrp, "set_%s_freq" % direction)(
+                uhd.types.TuneRequest(FREQUENCY_HZ, LO_OFFSET_HZ), 0)
+            result[direction] = {
+                "bandwidth": getattr(usrp, "get_%s_bandwidth" % direction)(0),
+                "freq": getattr(usrp, "get_%s_freq" % direction)(0),
+                "board_freq": client.request("get_frequency", dir=direction, chan=0)["hz"],
+            }
+    return result
+
+
+def share(args):
+    """Two blocks of one program, one for each direction, with arguments that differ."""
+    receiver = open_usrp(args)
+    transmitter = open_usrp(args + ",wire=cs8")
+    rx = receiver.get_rx_stream(uhd.usrp.StreamArgs("fc32", "sc16"))
+    tx = transmitter.get_tx_stream(uhd.usrp.StreamArgs("fc32", "sc16"))
+    samples = [rx.get_max_num_samps(), tx.get_max_num_samps()]
+    del rx, tx
+    return {"samples": samples}
+
+
+def stop_receiving(args):
+    usrp = open_usrp(args)
+    rx = usrp.get_rx_stream(uhd.usrp.StreamArgs("fc32", "sc16"))
+    buffer = np.zeros((1, rx.get_max_num_samps()), dtype=np.complex64)
+    md = uhd.types.RXMetadata()
+    rx.issue_stream_cmd(uhd.types.StreamCMD(uhd.types.StreamMode.start_cont))
+    rx.recv(buffer, md, FIRST_RECV_TIMEOUT_S)
+    time.sleep(RECEIVE_BEFORE_STOP_S)
+    rx.issue_stream_cmd(uhd.types.StreamCMD(uhd.types.StreamMode.stop_cont))
+    got = 0
+    while True:
+        got += rx.recv(buffer, md, RECV_TIMEOUT_S)
+        if md.end_of_burst or md.error_code != uhd.types.RXMetadataErrorCode.none:
+            break
+    del rx
+    return {"got_after_stop": got, "end_of_burst": bool(md.end_of_burst)}
 
 
 def receive(args, fmt, chans, mode_name, start_in, nsamps):
@@ -296,6 +375,36 @@ def end_burst_without_samples(args, fmt, addr, port, end_time):
     }
 
 
+def end_burst_too_late(args):
+    """Ends a burst with a send of no samples when it has long been over."""
+    usrp = open_usrp(args, SLOW_RATE_HZ)
+    tx = usrp.get_tx_stream(uhd.usrp.StreamArgs("fc32", "sc16"))
+    md = uhd.types.TXMetadata()
+    md.start_of_burst = True
+    samples = np.zeros((1, 20000), dtype=np.complex64)
+    tx.send(samples, md, SEND_TIMEOUT_S)
+    time.sleep(samples.size / SLOW_RATE_HZ + END_LATE_S)
+    md.start_of_burst = False
+    md.end_of_burst = True
+    tx.send(samples[:, :0], md, SEND_TIMEOUT_S)
+    events = async_events(tx)
+    del tx
+    return {"events": [name for name, _ in events]}
+
+
+def release_after_send(args, addr, port, nsamps):
+    """Lets go of the streamer right after the last send, as many programs do."""
+    usrp = open_usrp(args, SLOW_RATE_HZ)
+    tx = usrp.get_tx_stream(uhd.usrp.StreamArgs("fc32", "sc16"))
+    md = uhd.types.TXMetadata()
+    md.start_of_burst = True
+    md.end_of_burst = True
+    sent = tx.send(np.zeros((1, nsamps), dtype=np.complex64), md, SEND_TIMEOUT_S)
+    del tx
+    with control.ControlClient(addr, port) as client:
+        return {"sent": sent, "report": client.request("tx_report")}
+
+
 def poll_tx_status(args):
     usrp = open_usrp(args)
     tx = usrp.get_tx_stream(uhd.usrp.StreamArgs("fc32", "sc16"))
@@ -309,7 +418,8 @@ def poll_tx_status(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("mode", choices=["probe", "rx", "tx", "tx_empty_end", "tx_poll"])
+    parser.add_argument("mode", choices=["probe", "controls", "share", "rx", "rx_stop", "tx",
+                                         "tx_empty_end", "tx_late_end", "tx_release", "tx_poll"])
     parser.add_argument("--args", required=True, help="UHD device address")
     parser.add_argument("--format", default="fc32", choices=["fc32", "sc16"])
     parser.add_argument("--chans", default="0")
@@ -325,6 +435,17 @@ def main():
     try:
         if options.mode == "probe":
             result = probe(options.args)
+        elif options.mode == "controls":
+            result = controls(options.args, options.addr, options.port)
+        elif options.mode == "share":
+            result = share(options.args)
+        elif options.mode == "rx_stop":
+            result = stop_receiving(options.args)
+        elif options.mode == "tx_late_end":
+            result = end_burst_too_late(options.args)
+        elif options.mode == "tx_release":
+            result = release_after_send(options.args, options.addr, options.port,
+                                        options.nsamps)
         elif options.mode == "rx":
             chans = [int(c) for c in options.chans.split(",")]
             result = receive(options.args, options.format, chans, options.stream_mode,

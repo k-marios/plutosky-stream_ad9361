@@ -62,6 +62,11 @@ jobs:
           $SUDO apt-get install -y build-essential cmake curl libsoapysdr-dev python3-soapysdr \
             libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc \
             python3-grpcio python3-protobuf python3-numpy python3-pytest
+          # Without the recommended packages, which are GNU Radio and more.
+          $SUDO apt-get install -y --no-install-recommends python3-uhd uhd-soapysdr uhd-host
+          # A locale with a decimal comma, for the module tests.
+          $SUDO apt-get install -y locales
+          $SUDO locale-gen de_DE.UTF-8
       - name: Build
         run: |
           cmake -S soapy -B soapy/build -DCMAKE_BUILD_TYPE=Release
@@ -85,9 +90,13 @@ jobs:
         run: |
           python3 -m pytest soapy/tests/test_session_recovery.py soapy/tests/test_rx_source_filter.py \
             soapy/tests/test_setup_cleanup.py soapy/tests/test_probe_args.py \
-            soapy/tests/test_device_open.py soapy/tests/test_stream_losses.py -q
+            soapy/tests/test_device_open.py soapy/tests/test_stream_losses.py \
+            soapy/tests/test_uhd_mode.py -q
           python3 soapy/tests/test_tx_lifecycle.py
       - name: Host tools tests
+        env:
+          # The UHD tests are skipped without a word where a part of UHD is missing.
+          PLUTOSKY_REQUIRE_UHD: 1
         run: python3 -m pytest tools/tests -q
 
   csr-fixture:

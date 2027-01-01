@@ -19,6 +19,9 @@ need none of them. Run the commands below from the top directory of the reposito
 sudo apt install python3-grpcio python3-protobuf python3-numpy python3-soapysdr python3-pytest
 ```
 
+`iq_verify.py capture` and the tests of the module with UHD also need
+`python3-uhd uhd-soapysdr uhd-host`.
+
 `--help` lists the options of the first five tools. When one of them cannot do its work, for
 example because no board answers or a file is missing, it says why and ends with exit code 2.
 `vrt_bench.py`, `vrt_dump.py` and `iq_verify.py check` end with exit code 1 when they did
@@ -94,7 +97,8 @@ python3 soapy/tests/test_tx_lifecycle.py    # module with the daemon that make t
 
 Tests whose optional parts are missing are skipped. These parts are SoapySDR for Python, UHD
 for Python with SoapyUHD and UHD's example programs, `protoc`, and for the image scripts
-`fakeroot`, `cpio`, `curl` and `unzip`.
+`fakeroot`, `cpio`, `curl` and `unzip`. With `PLUTOSKY_REQUIRE_UHD=1` in the environment,
+missing UHD parts are a failure instead.
 
 [gateware/README.md](../gateware/README.md#simulation) has the simulations of the FPGA
 design.
