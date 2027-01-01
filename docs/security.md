@@ -12,7 +12,8 @@ The card's files boot the stock PlutoSDR ramdisk, which starts Dropbear SSH and
 gives `root` the vendor default password `analog`. The root filesystem is a RAM
 disk: Dropbear generates fresh host keys at every boot (unless saved keys are
 restored from QSPI), and a password changed with `passwd` lasts only until the
-next reboot.
+next reboot. The board also restarts by itself after an error in its kernel, so
+do not rely on `passwd` on a board that runs unattended.
 
 Change the password at the first login:
 

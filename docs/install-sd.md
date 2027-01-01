@@ -7,9 +7,9 @@ card's files as a zip, the card zip. To build it yourself, follow
 ## Before the first start
 
 Fit a dummy load or an attenuator to both transmit ports. The board sends a test tone
-there each time the daemon starts, also after a restart by hand, and its transmit
-amplifiers are always on, as [board.md](board.md) explains. The daemon is the program on
-the board that controls the radio.
+there each time the daemon starts, also after a restart by hand or by itself, and its
+transmit amplifiers are always on, as [board.md](board.md) explains. The daemon is the
+program on the board that controls the radio.
 
 ## Write the card
 
@@ -202,6 +202,19 @@ tail -F /var/log/messages
 
 The log is in RAM, so it is empty after a start. When it reaches 200 KB, it moves to
 `messages.0`. The board has no clock that runs without power, so the dates start in 1970.
+
+After an error in its Linux kernel, the board restarts by itself within about 10 seconds, and
+then needs as long as after any start. Programs have to set up their
+[streams](soapy-usage.md#troubleshooting) again. The log is empty then, and only the serial
+console has shown the error. To record it, leave this running on the computer, with the port
+from [above](#if-the-board-does-not-answer):
+
+```sh
+sudo screen -L -Logfile board.log /dev/ttyUSB1 115200
+```
+
+Press no key in it while the board starts, because that can stop U-Boot. Ctrl-A, then K and Y,
+ends the recording. Closing the window does not.
 
 | Message | Meaning |
 |---|---|

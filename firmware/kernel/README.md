@@ -63,15 +63,15 @@ security-relevant choices are:
 | Option | Setting | Effect and recommendation |
 |---|---|---|
 | `CONFIG_DEVMEM` | `=y`, `CONFIG_STRICT_DEVMEM` off | `/dev/mem` can reach RAM. The shipped config runs the daemon with `--uio /dev/uio0`; `/dev/mem` is only the fallback. Verify UIO, then enable `CONFIG_STRICT_DEVMEM` (and `CONFIG_IO_STRICT_DEVMEM` where supported) or disable `DEVMEM`. |
-| `CONFIG_PANIC_TIMEOUT` | `10` | Reboots 10 s after a panic, matching the board watchdog. `CONFIG_PANIC_ON_OOPS` is off, so an oops does not trigger it; keep the timeout non-zero. |
+| `CONFIG_PANIC_ON_OOPS` | `=y`, `CONFIG_PANIC_TIMEOUT` `10` | An error in the kernel (an oops) restarts the board. Without it, the kernel stops only the thread that failed, which may still hold locks, and the board can stay half working until somebody restarts it. Keep the timeout non-zero, or the kernel never restarts the board itself. An error at every start restarts the board again and again: `sysctl.kernel.panic_on_oops=0` at the end of `bootargs` in `uEnv.txt` turns this off. |
 | `CONFIG_HARDENED_USERCOPY` | off | User/kernel copies skip slab bounds checks. Enable it, and consider `CONFIG_FORTIFY_SOURCE`, `CONFIG_INIT_ON_ALLOC_DEFAULT_ON`, `CONFIG_SLAB_FREELIST_RANDOM` and `CONFIG_SLAB_FREELIST_HARDENED` (all off). |
 | `CONFIG_IKCONFIG_PROC` | on | Exposes `/proc/config.gz` (`CONFIG_IKCONFIG` is on too). Useful for bring-up; disable in production. |
 | `CONFIG_DEBUG_FS` | on, `DEBUG_FS_ALLOW_ALL` | The vendor `/etc/inittab` mounts debugfs on `/sys/kernel/debug`. Disable or restrict for deployment. |
 | `CONFIG_GCC_PLUGINS` | off | All tasks share one stack canary (`CONFIG_STACKPROTECTOR_PER_TASK` needs the plugins). With them on, the kernel does not build with GCC 13, and builds with GCC 11 only if its plugin headers are installed. |
 | `CONFIG_KEXEC` | on | Lets root load another kernel. Disable it if unused. |
 
-Except for the panic timeout, these are open recommendations for a deployment
-image: check the `/dev/mem` fallback before enabling `STRICT_DEVMEM`.
+Except for the restart after an error, these are open recommendations for a
+deployment image: check the `/dev/mem` fallback before enabling `STRICT_DEVMEM`.
 
 Already enabled: `CONFIG_STACKPROTECTOR_STRONG`, `CONFIG_SECCOMP` and
 `CONFIG_SECCOMP_FILTER`, `CONFIG_STRICT_KERNEL_RWX`, and a pinned
@@ -86,8 +86,10 @@ The kernel builds the watchdog core and both watchdog drivers
 as `watchdog0` at `0xf8005000` with a 10 s timeout and `reset-on-timeout`, and
 the vendor ramdisk's `/etc/init.d/S15watchdog` runs BusyBox
 `watchdog -t 5 -T 10 /dev/watchdog`, which pets it every 5 s once userland is
-up. The 10 s panic timeout reboots the board after a kernel panic, matching
-the watchdog, and the watchdog service covers a hard hang that stops userland
-without a panic. Keep both enabled. With `CONFIG_WATCHDOG_NOWAYOUT` off, a
-process that closes `/dev/watchdog` cleanly can disable it; consider enabling
+up. It restarts the board after a hard hang that stops userland. After a kernel
+error nothing pets it either, so it usually restarts the board 5 to 10 s later,
+before the kernel's own 10 s are over. The kernel restarts the board if the
+watchdog is off. Keep both enabled. Neither notices when only the daemon or only
+one processor core hangs. With `CONFIG_WATCHDOG_NOWAYOUT` off, a process that
+closes `/dev/watchdog` cleanly can disable it; consider enabling
 `CONFIG_WATCHDOG_NOWAYOUT=y` for an unattended deployment.
