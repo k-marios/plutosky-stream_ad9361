@@ -64,6 +64,10 @@ static const double kTxStartupDiagnosticSeconds = 0.2;
 // How far ahead of the current hardware time an untimed transmit burst starts,
 // so its first packet is not late when it reaches the board.
 static const long long kTxUntimedLeadNs = 10000000;
+// The same for a UHD program's burst that began at a set time and has fallen behind.
+// Shorter, because the program may have sent the next ones already, and what goes on
+// for longer covers them. Leaves the network some time beyond kTxPacketLeadSeconds.
+static const long long kTxGoOnLeadNs = 2500000;
 static const auto kTxEndBurstDrainTimeout = std::chrono::seconds(1);
 // How much longer to wait for the status report that says the burst has played.
 static const auto kTxEndBurstReportDelay = std::chrono::milliseconds(50);
@@ -85,6 +89,9 @@ static const int64_t kTxLateReportMs = 100;
 // How often a late packet is sent, for the board to report it.
 static const auto kTxLateReportInterval = std::chrono::milliseconds(10);
 static const char *const kUhdWireArg = "WIRE";
+// Longest that closing a stream of a UHD program waits for its queue to play. A full
+// transmit window lasts this long at the lowest sample rate.
+static const auto kTxClosePlayOutLimit = std::chrono::seconds(60);
 
 PlutoSkyStream::~PlutoSkyStream()
 {
@@ -353,12 +360,21 @@ void SoapyPlutoSky::forgetStream(const PlutoSkyStream &stream)
 void SoapyPlutoSky::pushStatus(PlutoSkyStream *stream, int code, int flags, long long timeNs)
 {
     std::lock_guard<std::mutex> lock(stream->statusMutex);
-    if (stream->status.size() >= kMaxStatusItems) stream->status.pop_front();
-    StatusItem item;
-    item.code = code;
-    item.flags = flags;
-    item.timeNs = timeNs;
-    stream->status.push_back(item);
+    const size_t limit = uhdCompatibility_ ? kMaxUhdStatusItems : kMaxStatusItems;
+    // SoapyUHD passes on one channel of an event, and UHD programs count one
+    // acknowledgement for each channel of a burst.
+    const bool perChannel = uhdCompatibility_ && (flags & SOAPY_SDR_END_BURST) != 0;
+    const size_t count = perChannel ? stream->channels.size() : 1;
+    for (size_t ch = 0; ch < count; ch++)
+    {
+        if (stream->status.size() >= limit) stream->status.pop_front();
+        StatusItem item;
+        item.code = code;
+        item.flags = flags;
+        item.timeNs = timeNs;
+        item.chanMask = perChannel ? size_t(1) << ch : 0;
+        stream->status.push_back(item);
+    }
     stream->statusCv.notify_all();
 }
 
@@ -564,7 +580,8 @@ void SoapyPlutoSky::onStreamStatus(const plutosky::v1::StreamStatus &status, con
     const uint64_t overflow = status.overflow();
     const uint64_t gaps = status.gaps();
 
-    std::vector<StatusItem> items = takePlayedBursts(stream.get(), consumed, ticks, rates);
+    const std::vector<StatusItem> acks = takePlayedBursts(stream.get(), consumed, ticks, rates);
+    std::vector<StatusItem> items;
     {
         std::lock_guard<std::mutex> lock(stream->statusMutex);
 
@@ -636,11 +653,21 @@ void SoapyPlutoSky::onStreamStatus(const plutosky::v1::StreamStatus &status, con
             item.code = SOAPY_SDR_TIME_ERROR;
             items.push_back(item);
         }
-        if (underrun > stream->lastUnderrun)
+        const bool ranOut = underrun > stream->lastUnderrun;
+        // The board counts on for as long as it has no samples, which a USRP
+        // reports once.
+        const bool same = stream->underflowTold && stream->underflowConsumed == consumed;
+        const bool known =
+            uhdCompatibility_ && (same || stream->reportTicks < stream->gapEndTicks);
+        if (ranOut && !known)
         {
             item.code = SOAPY_SDR_UNDERFLOW;
             items.push_back(item);
+            stream->underflowTicks = ticks;
         }
+        stream->underflowTold = ranOut && (!known || same);
+        stream->underflowConsumed = consumed;
+        stream->reportTicks = ticks;
         if (overflow > stream->lastOverflow || gaps > stream->lastGaps)
         {
             if (stream->lossLog.due(nowMs, folded))
@@ -661,6 +688,9 @@ void SoapyPlutoSky::onStreamStatus(const plutosky::v1::StreamStatus &status, con
         stream->lastUnderrun = underrun;
         stream->lastOverflow = overflow;
         stream->lastGaps = gaps;
+        // A UHD program may read one event for each burst, and has to learn then
+        // that the burst was late.
+        items.insert(uhdCompatibility_ ? items.end() : items.begin(), acks.begin(), acks.end());
     }
     for (const auto &item : items) pushStatus(stream.get(), item.code, item.flags, item.timeNs);
 }
@@ -1016,6 +1046,7 @@ void SoapyPlutoSky::closeStream(SoapySDR::Stream *handle)
             if (entry.get() == raw) stream = entry;
     }
     if (!stream) return;
+    playOutQueuedBursts(stream.get());
     // Closing discards what is queued, so it does not end an open burst first.
     discardQueuedBursts(stream.get());
     // The handle is gone after this call, so nothing the board does or does not
@@ -1055,6 +1086,27 @@ void SoapyPlutoSky::closeStream(SoapySDR::Stream *handle)
     // reference keep it alive until they finish.
 }
 
+// A UHD program lets go of its streamer right after its last samples and expects
+// them to be transmitted all the same. SoapyUHD has ended the burst by then.
+void SoapyPlutoSky::playOutQueuedBursts(PlutoSkyStream *stream)
+{
+    if (!uhdCompatibility_ || stream->direction != SOAPY_SDR_TX || !stream->running
+        || stream->txBurstOpen)
+        return;
+    const auto played = queuedBurstsEnd(stream);
+    const auto limit = std::chrono::steady_clock::now() + kTxClosePlayOutLimit;
+    if (played > limit)
+        SoapySDR::logf(SOAPY_SDR_WARNING,
+                       "plutosky: closing TX stream %lld drops what it has queued for later than "
+                       "%lld s from now",
+                       static_cast<long long>(stream->streamId),
+                       static_cast<long long>(kTxClosePlayOutLimit.count()));
+    std::unique_lock<std::mutex> lock(stream->statusMutex);
+    stream->statusCv.wait_until(lock, std::min(played, limit) + kTxEndBurstReportDelay, [stream] {
+        return stream->burstEnds.empty() || stream->failed || stream->sessionLost;
+    });
+}
+
 size_t SoapyPlutoSky::getStreamMTU(SoapySDR::Stream *handle) const
 {
     const PlutoSkyStream *stream = reinterpret_cast<const PlutoSkyStream *>(handle);
@@ -1079,6 +1131,8 @@ void SoapyPlutoSky::startDaemonStream(PlutoSkyStream *stream, const bool timed,
     stream->lastUnderrun = 0;
     stream->lastOverflow = 0;
     stream->lastGaps = 0;
+    stream->underflowTold = false;
+    stream->underflowTicks = stream->gapEndTicks = stream->reportTicks = 0;
 }
 
 void SoapyPlutoSky::stopDaemonStream(PlutoSkyStream *stream)
@@ -1282,9 +1336,27 @@ int SoapyPlutoSky::activateStream(SoapySDR::Stream *handle, const int flags,
                                kTxDeactivateEndTimeoutUs);
             if (timed || !stream->active) stream->txCarryElems = 0;
         }
+        if (!timed && startsOnWrite(stream, write.owns_lock())) return 0;
         return startStream(handle, flags, timeNs, numElems, write.owns_lock());
     }
     return startStream(handle, flags, timeNs, numElems, false);
+}
+
+// SoapyUHD activates the stream for the first send of a burst, also if that only ends
+// a burst that has already ended. Leaves starting the board's stream, which turns the
+// transmitter on, to the first write that has samples. ownsWriter: the caller holds
+// txWriteMutex.
+bool SoapyPlutoSky::startsOnWrite(PlutoSkyStream *stream, const bool ownsWriter)
+{
+    if (!uhdCompatibility_ || stream->sessionLost.load() || control_->sessionLost()) return false;
+    std::lock_guard<std::mutex> park(stream->parkMutex);
+    if (stream->running || stream->failed || stream->stopFailed) return false;
+    if (ownsWriter) resetTxWriter(stream);
+    else stream->txWriterReset.store(true);
+    stream->txTicksValid = false;
+    stream->txStarvedStop.store(true);
+    stream->active = true;
+    return true;
 }
 
 // Forgets the last run. Called with txWriteMutex held.
@@ -1292,6 +1364,7 @@ void SoapyPlutoSky::resetTxWriter(PlutoSkyStream *stream)
 {
     stream->txWriterReset.store(false);
     stream->txBurstOpen = false;
+    stream->txBurstAllLate = false;
     stream->txCarryElems = 0;
     stream->txPending.clear();
     stream->txPacer.reset();
@@ -1321,7 +1394,11 @@ int SoapyPlutoSky::startStream(SoapySDR::Stream *handle, const int flags,
         throw std::runtime_error("plutosky: the control session was lost; close and reopen the stream");
     }
     std::lock_guard<std::mutex> starting(startMutex_);
-    refreshSampleRate();
+    // SoapyUHD activates the stream for every burst, and a request for each makes
+    // short ones late. The board refuses another rate while the stream runs.
+    const bool ratesKnown = uhdCompatibility_ && stream->direction == SOAPY_SDR_TX
+                         && stream->running && !stream->failed && !stream->stopFailed;
+    if (!ratesKnown) refreshSampleRate();
     const SampleRates rates = ratesSnapshot();
 
     const bool timed = (flags & SOAPY_SDR_HAS_TIME) != 0;
@@ -1343,6 +1420,15 @@ int SoapyPlutoSky::startStream(SoapySDR::Stream *handle, const int flags,
         stopDaemonStream(stream);
         {
             std::lock_guard<std::mutex> lock(stream->mutex);
+            if (uhdCompatibility_ && stream->burstLimited && !stream->replacedWarned)
+            {
+                // A USRP would queue it.
+                stream->replacedWarned = true;
+                SoapySDR::log(SOAPY_SDR_WARNING,
+                              "plutosky: a stream command replaces the one before it, whose "
+                              "samples have not all been read. Read them before the next command");
+            }
+            stream->endOfBurstDue = false;
             stream->queue.clear();
             stream->haveNextTicks = false;
             stream->queueOverflowed = false;
@@ -1415,13 +1501,14 @@ int SoapyPlutoSky::startStream(SoapySDR::Stream *handle, const int flags,
 
 // Ends the open burst if samples of it are still queued ahead of the air, so
 // that they play. SoapyUHD needs this: it does not write the empty end-of-burst
-// send of a UHD application, and only deactivates the stream.
-void SoapyPlutoSky::endQueuedBurst(PlutoSkyStream *stream)
+// send of a UHD application, and only deactivates the stream. Returns whether the
+// burst was over before that, so that nothing is left to end.
+bool SoapyPlutoSky::endQueuedBurst(PlutoSkyStream *stream)
 {
     // A write still running on another thread means the application is
     // aborting, not ending a burst it has finished writing.
     std::unique_lock<std::mutex> write(stream->txWriteMutex, std::try_to_lock);
-    if (!write.owns_lock()) return;
+    if (!write.owns_lock()) return false;
     if (stream->txWriterReset.load()) resetTxWriter(stream);
     // Held elements can be all of the burst. They have no time yet if the burst
     // has none, and one that means nothing any more if the clock was changed
@@ -1430,33 +1517,68 @@ void SoapyPlutoSky::endQueuedBurst(PlutoSkyStream *stream)
                    && (!stream->txTicksValid
                        || (stream->txTicks > stream->txStaleTicks.load()
                            && !stream->txTimesForgotten.load()));
-    if (!stream->txBurstOpen && !held) return;
+    if (!stream->txBurstOpen && !held) return false;
+    // The board reports a burst that came too late as a whole, so it gets the end
+    // as well, and the samples if all of them are still held. The stream runs on, and
+    // the next burst can still be in time.
+    const bool allLate =
+        uhdCompatibility_ && (stream->txBurstOpen ? stream->txBurstAllLate : held);
     double boardTicks = 0.0;
     uint64_t queuedUntil = stream->txNextFreeTick.load();
     if (held && stream->txTicksValid) queuedUntil = std::max(queuedUntil, stream->txTicks);
-    if ((!held || stream->txTicksValid) && estimateBoardTicks(ratesSnapshot(), boardTicks)
+    if (!allLate && (!held || stream->txTicksValid)
+        && estimateBoardTicks(ratesSnapshot(), boardTicks)
         && static_cast<double>(queuedUntil) <= boardTicks)
-        return;
-    writeStreamLocked(reinterpret_cast<SoapySDR::Stream *>(stream), nullptr, 0,
-                      SOAPY_SDR_END_BURST, 0, kTxDeactivateEndTimeoutUs);
+        return true;
+    const int ret = writeStreamLocked(reinterpret_cast<SoapySDR::Stream *>(stream), nullptr, 0,
+                                      SOAPY_SDR_END_BURST, 0, kTxDeactivateEndTimeoutUs);
+    if (uhdCompatibility_ && ret == SOAPY_SDR_TIMEOUT)
+        SoapySDR::log(SOAPY_SDR_WARNING,
+                      "plutosky: the transmit queue is full of samples for later and has no room "
+                      "for the end of the burst, so they are dropped. End such a burst with its "
+                      "last samples");
+    return false;
+}
+
+// Tells a UHD program that waits for it that a burst has ended which it ended too
+// late for the board to do so.
+void SoapyPlutoSky::pushBurstAck(PlutoSkyStream *stream, const uint64_t endTicks)
+{
+    const SampleRates rates = ratesSnapshot();
+    pushStatus(stream, 0, SOAPY_SDR_HAS_TIME | SOAPY_SDR_END_BURST,
+               ticksToNs(static_cast<long long>(endTicks + rates.txDelayTicks), rates.tickRateHz));
 }
 
 int SoapyPlutoSky::deactivateStream(SoapySDR::Stream *handle, const int, const long long)
 {
     PlutoSkyStream *stream = reinterpret_cast<PlutoSkyStream *>(handle);
+    bool over = false;
+    uint64_t endTicks = 0;
+    int ret = 0;
     try
     {
-        if (stream->direction == SOAPY_SDR_TX && stream->running && !stream->txStarvedStop.load())
-            endQueuedBurst(stream);
+        if (stream->direction == SOAPY_SDR_TX)
+        {
+            // The module has stopped a starved stream, which ended its burst.
+            if (stream->txStarvedStop.load()) over = stream->txBurstOpen;
+            else if (stream->running) over = endQueuedBurst(stream);
+        }
+        endTicks = stream->txNextFreeTick.load();
         parkOrStopStream(stream);
     }
     catch (const std::exception &error)
     {
         SoapySDR::logf(SOAPY_SDR_ERROR, "plutosky: deactivating stream %lld failed: %s",
                        static_cast<long long>(stream->streamId), error.what());
-        return SOAPY_SDR_STREAM_ERROR;
+        ret = SOAPY_SDR_STREAM_ERROR;
     }
-    return 0;
+    // The burst has played, also if the board did not stop the stream.
+    if (uhdCompatibility_ && over && !stream->failed)
+    {
+        stream->txBurstOpen = false;
+        pushBurstAck(stream, endTicks);
+    }
+    return ret;
 }
 
 // Parks a transmit stream whose burst has ended and stops any other stream. The
@@ -1486,6 +1608,7 @@ void SoapyPlutoSky::parkOrStopStream(PlutoSkyStream *stream)
         }
     }
     const bool rxWasActive = stream->active && stream->direction == SOAPY_SDR_RX;
+    const bool rxRan = rxWasActive && stream->running;
     std::exception_ptr stopError;
     {
         // The parking thread may be stopping a starved stream at this moment.
@@ -1500,8 +1623,16 @@ void SoapyPlutoSky::parkOrStopStream(PlutoSkyStream *stream)
     {
         std::lock_guard<std::mutex> lock(stream->mutex);
         stream->accepting = false;
-        stream->queue.clear();
+        if (uhdCompatibility_ && rxRan)
+        {
+            // A UHD program can read what arrived before it stopped the stream, and
+            // the last of it ends the burst.
+            if (stream->queue.empty()) stream->endOfBurstDue = true;
+            else stream->queue.back().endOfBurst = true;
+        }
+        else if (!uhdCompatibility_ || stream->direction == SOAPY_SDR_TX) stream->queue.clear();
     }
+    stream->cv.notify_all();
     if (stopError) std::rethrow_exception(stopError);
 }
 
@@ -1519,6 +1650,13 @@ int SoapyPlutoSky::readStream(SoapySDR::Stream *handle, void *const *buffs, cons
         const auto deadline = std::chrono::steady_clock::now() + callerTimeout(timeoutUs);
         while (stream->queue.empty() && !stream->sessionLost.load())
         {
+            if (stream->endOfBurstDue)
+            {
+                stream->endOfBurstDue = false;
+                stream->burstLimited = false;
+                flags = SOAPY_SDR_END_BURST;
+                return 0;
+            }
             // Everything received before the board stopped the stream is read.
             if (stream->failed.load()) return SOAPY_SDR_STREAM_ERROR;
             const auto now = std::chrono::steady_clock::now();
@@ -1575,7 +1713,11 @@ int SoapyPlutoSky::readStream(SoapySDR::Stream *handle, void *const *buffs, cons
     }
     else
     {
-        if (packet.endOfBurst) flags |= SOAPY_SDR_END_BURST;
+        if (packet.endOfBurst)
+        {
+            flags |= SOAPY_SDR_END_BURST;
+            if (uhdCompatibility_) stream->burstLimited = false;
+        }
         stream->queue.pop_front();
     }
     lock.unlock();
@@ -1636,12 +1778,30 @@ uint64_t SoapyPlutoSky::untimedStartTicks(const PlutoSkyStream *stream, const Sa
                     stream->txNextFreeTick.load());
 }
 
+// Reports a gap in the open burst, which the board does not always do.
+void SoapyPlutoSky::pushGap(PlutoSkyStream *stream, const SampleRates &rates,
+                            const uint64_t fromTicks, const uint64_t toTicks)
+{
+    if (uhdCompatibility_)
+    {
+        std::lock_guard<std::mutex> lock(stream->statusMutex);
+        const bool known = stream->underflowTicks >= fromTicks;
+        stream->gapEndTicks = toTicks;
+        if (known) return;
+    }
+    pushStatus(stream, SOAPY_SDR_UNDERFLOW, SOAPY_SDR_HAS_TIME,
+               ticksToNs(static_cast<long long>(fromTicks), rates.tickRateHz));
+}
+
 // Deals with a packet that is too late, or about to be: the program paused, or the
 // host was busy. The board would drop it, and all that follow it as long as the
-// program is no faster than the sample rate. Returns whether to skip the packet.
+// program is no faster than the sample rate. goesOn: the write has no time of its own
+// and is a UHD program's, whose burst a USRP goes on with at once. Returns whether to
+// skip the packet.
 bool SoapyPlutoSky::skipLatePacket(PlutoSkyStream *stream, const SampleRates &rates,
                                    const double boardTicks, const double shortLeadTicks,
-                                   const bool startsWrite, const bool endOfBurst)
+                                   const bool startsWrite, const bool goesOn,
+                                   const bool endOfBurst)
 {
     // The estimate of the board's clock is off by the network's delay, so a lead
     // that looks sufficient can fall short. The board's reports tell.
@@ -1652,25 +1812,25 @@ bool SoapyPlutoSky::skipLatePacket(PlutoSkyStream *stream, const SampleRates &ra
     const int64_t reportMs = stream->txLateReportMs.load();
     const bool reported =
         reportMs > stream->txMovedMs + kTxLateReportMs && nowMs - reportMs < kTxLateReportMs;
-    const bool moves = stream->txBurstTimed
-        ? startsWrite && stream->txLateness.lasts(now, shortLead, reported,
-                                                  stream->txLateCount.load(), stream->txPackets)
-        : shortLead || reported;
+    const bool moves = !stream->txBurstTimed ? shortLead || reported
+        : goesOn ? leadTicks < 0.0 || reported
+        : startsWrite && stream->txLateness.lasts(now, shortLead, reported,
+                                                  stream->txLateCount.load(), stream->txPackets);
     if (moves)
     {
         // The burst goes on a little ahead of the clock. The board plays zeros
         // until then, but it does not report every such gap.
         const uint64_t queuedUntil = stream->txNextFreeTick.load();
+        // Packets that the board has reported show that the short lead is not enough.
+        const long long leadNs = stream->txBurstTimed && goesOn && !reported
+            ? kTxGoOnLeadNs : kTxUntimedLeadNs;
         const uint64_t ticks = std::max(
-            static_cast<uint64_t>(boardTicks
-                                  + SoapySDR::timeNsToTicks(kTxUntimedLeadNs, rates.tickRateHz)),
+            static_cast<uint64_t>(boardTicks + SoapySDR::timeNsToTicks(leadNs, rates.tickRateHz)),
             queuedUntil);
         // For a report alone, a gap has to win some lead.
         const uint64_t least = shortLead ? 0 : static_cast<uint64_t>(shortLeadTicks);
         if (ticks <= stream->txTicks + least) return false;
-        if (stream->txBurstOpen)
-            pushStatus(stream, SOAPY_SDR_UNDERFLOW, SOAPY_SDR_HAS_TIME,
-                       ticksToNs(static_cast<long long>(queuedUntil), rates.tickRateHz));
+        if (stream->txBurstOpen) pushGap(stream, rates, queuedUntil, ticks);
         stream->txTicks = ticks;
         stream->txBurstTimed = false;
         stream->txMovedMs = nowMs;
@@ -1759,6 +1919,7 @@ int SoapyPlutoSky::writeStreamLocked(SoapySDR::Stream *handle, const void *const
             stream->txBurstOpen = false;
             stream->txTicksValid = false;
             stream->txCarryElems = 0;
+            if (uhdCompatibility_) pushBurstAck(stream, stream->txNextFreeTick.load());
             return 0;
         }
         // What is held belongs to the burst that starved.
@@ -1825,6 +1986,8 @@ int SoapyPlutoSky::writeStreamLocked(SoapySDR::Stream *handle, const void *const
         stream->txTicksValid = true;
         stream->txBurstTimed = true;
         stream->txLateness.reset();
+        // Late packets reported from now on can be those of the burst before.
+        if (uhdCompatibility_) stream->txMovedMs = steadyMs();
     }
     stream->txCarryElems = 0;
 
@@ -1966,8 +2129,14 @@ int SoapyPlutoSky::writeStreamLocked(SoapySDR::Stream *handle, const void *const
             stream->window * stream->elemsPerPacket * rates.txTicksPerSample);
         const double shortLeadTicks =
             std::min(kTxPacketLeadSeconds * rates.tickRateHz, halfWindowTicks);
-        if (clockKnown && numElems != 0 && !flushHeld
-            && skipLatePacket(stream, rates, boardTicks, shortLeadTicks, sent == 0, endOfBurst))
+        const bool goesOn = uhdCompatibility_ && (flags & SOAPY_SDR_HAS_TIME) == 0;
+        const bool skipped = clockKnown && numElems != 0 && !flushHeld
+            && skipLatePacket(stream, rates, boardTicks, shortLeadTicks, sent == 0, goesOn,
+                              endOfBurst);
+        // The estimate is behind the board's clock, never ahead of it.
+        const bool late = clockKnown && static_cast<double>(stream->txTicks) < boardTicks;
+        stream->txBurstAllLate = late && (!stream->txBurstOpen || stream->txBurstAllLate);
+        if (skipped)
         {
             stream->txTicks += take * rates.txTicksPerSample;
             stream->txBurstOpen = true;
@@ -2090,8 +2259,14 @@ int SoapyPlutoSky::writeStreamLocked(SoapySDR::Stream *handle, const void *const
         if (endOfBurst)
         {
             stream->txLateness.reset();
-            std::lock_guard<std::mutex> lock(stream->statusMutex);
-            stream->burstEnds.push_back(TxBurstEnd{consumedAfter, stream->txTicks});
+            // A burst that was too late as a whole when it was sent gets no
+            // acknowledgement, only the time errors. But a program that ends it with
+            // a send of its own waits for one.
+            if (!uhdCompatibility_ || !stream->txBurstAllLate || numElems == 0)
+            {
+                std::lock_guard<std::mutex> lock(stream->statusMutex);
+                stream->burstEnds.push_back(TxBurstEnd{consumedAfter, stream->txTicks});
+            }
         }
         sent += take;
         emptyEndOfBurst = false;
@@ -2139,8 +2314,9 @@ int SoapyPlutoSky::readStreamStatus(SoapySDR::Stream *handle, size_t &chanMask, 
     const StatusItem item = stream->status.front();
     stream->status.pop_front();
 
-    chanMask = 0;
-    for (size_t i = 0; i < stream->channels.size(); i++) chanMask |= size_t(1) << i;
+    chanMask = item.chanMask;
+    if (chanMask == 0)
+        for (size_t i = 0; i < stream->channels.size(); i++) chanMask |= size_t(1) << i;
     flags = item.flags;
     timeNs = item.timeNs;
     return item.code;

@@ -4,6 +4,7 @@
 #include "RxTimeOffset.hpp"
 #include "StreamArgs.hpp"
 #include "IntegerHz.hpp"
+#include "UhdControls.hpp"
 #include "UhdSerial.hpp"
 
 #include <SoapySDR/Formats.hpp>
@@ -95,6 +96,7 @@ SoapyPlutoSky::SoapyPlutoSky(const SoapySDR::Kwargs &args)
     {
         cs16Format_ = HostFormat::Cs16Msb;
         uhdCompatibility_ = true;
+        applyUhdArgs(args);
     }
     const auto scaleArg = args.find(kCs16ScaleArg);
     if (scaleArg != args.end() && !cs16FormatFromScale(scaleArg->second, cs16Format_))
@@ -131,7 +133,9 @@ SoapyPlutoSky::SoapyPlutoSky(const SoapySDR::Kwargs &args)
                                  + ", not " + wantedSerial);
     }
     chip_ = info.chip;
-    hardwareKey_ = hardwareKey(args, serial_);
+    // Some UHD programs look for a USRP's model in this name, and a serial can hold
+    // one by chance.
+    hardwareKey_ = hardwareKey(args, uhdCompatibility_ ? std::string() : serial_);
     rxTimeOffsetNs_ = parseRxTimeOffsetNs(args);
     numChannels_ = info.channels;
     const BoardRanges ranges = boardRanges(info);
@@ -151,6 +155,9 @@ SoapyPlutoSky::SoapyPlutoSky(const SoapySDR::Kwargs &args)
     }
     txGainDb_.assign(numChannels_, kTxGainMinDb);
     txEnabled_.assign(numChannels_, false);
+    uhdAgc_.assign(numChannels_, false);
+    uhdRxDsp_.assign(numChannels_, UhdDspFrequency(1.0));
+    uhdTxDsp_.assign(numChannels_, UhdDspFrequency(-1.0));
     minRate_ = info.minRate;
     maxRate_ = info.maxRate;
     wireFormats_ = info.formats;
@@ -170,6 +177,28 @@ SoapyPlutoSky::SoapyPlutoSky(const SoapySDR::Kwargs &args)
         SoapySDR::logf(SOAPY_SDR_WARNING,
                        "%s; the board has no valid sample rate until one is set", error.what());
     }
+}
+
+// The arguments a UHD program gives a USRP for what it can also set later. All
+// others, such as those for a USRP's network link, mean nothing here.
+void SoapyPlutoSky::applyUhdArgs(const SoapySDR::Kwargs &args)
+{
+    const auto clockSource = args.find("clock_source");
+    if (clockSource != args.end()) setClockSource(clockSource->second);
+    const auto timeSource = args.find("time_source");
+    if (timeSource != args.end()) setTimeSource(timeSource->second);
+    const auto masterClock = args.find("master_clock_rate");
+    if (masterClock == args.end()) return;
+    double rate = 0.0;
+    try
+    {
+        rate = parseFiniteDouble(masterClock->second, "master_clock_rate");
+    }
+    catch (const std::exception &error)
+    {
+        throw std::runtime_error(std::string("plutosky: ") + error.what());
+    }
+    setMasterClockRate(rate);
 }
 
 SoapyPlutoSky::~SoapyPlutoSky()
@@ -299,6 +328,14 @@ void SoapyPlutoSky::setAntenna(const int direction, const size_t channel, const 
     // Some clients and some UHD paths send NONE as a placeholder meaning "leave the
     // antenna alone". Failing that would discard the rest of a settings apply.
     if (name.empty() || name == "NONE" || name == "none") return;
+    if (uhdCompatibility_ && isUsrpAntenna(name))
+    {
+        // Not the port with that name: the channel decides which one it is.
+        SoapySDR::logf(SOAPY_SDR_INFO, "plutosky: antenna %s asked for, %s channel %zu has only %s",
+                       name.c_str(), direction == SOAPY_SDR_RX ? "receive" : "transmit", channel,
+                       getAntenna(direction, channel).c_str());
+        return;
+    }
     const std::string applied = control_->setAntenna(protoDirection(direction), channel, name);
     std::lock_guard<std::mutex> lock(antennasMutex_);
     antennas_[direction][channel] = applied;
@@ -324,7 +361,8 @@ std::vector<std::string> SoapyPlutoSky::listGains(const int, const size_t) const
     // The AD9361 exposes one overall receive gain here, not separate LNA,
     // mixer and PGA stages. A second "PGA" element would only duplicate the
     // global gain slider in some client applications.
-    return std::vector<std::string>();
+    if (!uhdCompatibility_) return std::vector<std::string>();
+    return std::vector<std::string>(1, kUhdGainElement);
 }
 
 bool SoapyPlutoSky::hasGainMode(const int direction, const size_t) const
@@ -350,11 +388,21 @@ void SoapyPlutoSky::setGainMode(const int direction, const size_t channel, const
         }
     }
     writeSetting(direction, channel, "gain_mode", mode);
+    if (!uhdCompatibility_) return;
+    std::lock_guard<std::mutex> lock(uhdMutex_);
+    uhdAgc_.at(channel) = automatic;
 }
 
 bool SoapyPlutoSky::getGainMode(const int direction, const size_t channel) const
 {
     if (direction != SOAPY_SDR_RX) return false;
+    if (uhdCompatibility_)
+    {
+        // The board can start in automatic gain. A USRP does not, and UHD would
+        // warn that the first gain request is ignored, which it is not.
+        std::lock_guard<std::mutex> lock(uhdMutex_);
+        return uhdAgc_.at(channel);
+    }
     try
     {
         return control_->gainMode(protoDirection(direction), channel) != "manual";
@@ -410,23 +458,48 @@ SoapySDR::Range SoapyPlutoSky::getGainRange(const int direction, const size_t) c
     return SoapySDR::Range(kRxGainMinDb, kRxGainMaxDb, kRxGainStepDb);
 }
 
-// listGains() is empty: the part has one overall gain, not named stages. The
-// SoapySDR base class forwards a named call to the global gain, which would
-// hide a bogus element name, so reject them explicitly.
-void SoapyPlutoSky::setGain(const int, const size_t, const std::string &name, const double)
+// Only UHD programs get a named gain stage. The SoapySDR base class forwards a
+// named call to the global gain, which would hide a bogus element name, so reject
+// them explicitly.
+void SoapyPlutoSky::checkGainElement(const std::string &name) const
 {
-    throw std::runtime_error("plutosky: no named gain element " + name);
+    if (!uhdCompatibility_ || name != kUhdGainElement)
+        throw std::runtime_error("plutosky: no named gain element " + name);
 }
 
-double SoapyPlutoSky::getGain(const int, const size_t, const std::string &name) const
+void SoapyPlutoSky::setGain(const int direction, const size_t channel, const std::string &name,
+                            const double value)
 {
-    throw std::runtime_error("plutosky: no named gain element " + name);
+    checkGainElement(name);
+    if (!std::isfinite(value)) throw std::runtime_error("plutosky: the gain must be a number");
+    if (direction == SOAPY_SDR_RX)
+    {
+        // UHD tells the program that automatic gain ignores this. If the program
+        // has not turned that on itself, asking for a gain turns it off.
+        if (getGainMode(direction, channel)) return;
+        setGainMode(direction, channel, false);
+    }
+    // UHD limits a named gain only when the program does not name it.
+    const SoapySDR::Range range = getGainRange(direction, channel);
+    setGain(direction, channel, std::min(range.maximum(), std::max(range.minimum(), value)));
 }
 
-SoapySDR::Range SoapyPlutoSky::getGainRange(const int, const size_t,
+double SoapyPlutoSky::getGain(const int direction, const size_t channel,
+                              const std::string &name) const
+{
+    checkGainElement(name);
+    if (direction == SOAPY_SDR_RX) return getGain(direction, channel);
+    // The gain on the board is the lowest until a stream transmits, but a UHD
+    // program that has just set one expects to read that.
+    std::lock_guard<std::mutex> lock(txGainMutex_);
+    return txGainDb_.at(channel);
+}
+
+SoapySDR::Range SoapyPlutoSky::getGainRange(const int direction, const size_t channel,
                                             const std::string &name) const
 {
-    throw std::runtime_error("plutosky: no named gain element " + name);
+    checkGainElement(name);
+    return getGainRange(direction, channel);
 }
 
 static bool boolSetting(const std::string &value, const char *key)
@@ -462,7 +535,14 @@ double SoapyPlutoSky::getFrequency(const int direction, const size_t channel) co
 
 std::vector<std::string> SoapyPlutoSky::listFrequencies(const int, const size_t) const
 {
-    return std::vector<std::string>(1, kFrequencyComponent);
+    std::vector<std::string> names(1, kFrequencyComponent);
+    if (uhdCompatibility_) names.push_back(kUhdDspComponent);
+    return names;
+}
+
+UhdDspFrequency &SoapyPlutoSky::uhdDsp(const int direction, const size_t channel) const
+{
+    return (direction == SOAPY_SDR_RX ? uhdRxDsp_ : uhdTxDsp_).at(channel);
 }
 
 SoapySDR::RangeList SoapyPlutoSky::getFrequencyRange(const int, const size_t) const
@@ -481,20 +561,52 @@ static void checkFrequencyComponent(const std::string &name)
 void SoapyPlutoSky::setFrequency(const int direction, const size_t channel, const std::string &name,
                                  const double frequency, const SoapySDR::Kwargs &args)
 {
-    checkFrequencyComponent(name);
-    setFrequency(direction, channel, frequency, args);
+    if (!uhdCompatibility_)
+    {
+        checkFrequencyComponent(name);
+        setFrequency(direction, channel, frequency, args);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(uhdMutex_);
+    UhdDspFrequency &dsp = uhdDsp(direction, channel);
+    if (name != kUhdDspComponent)
+    {
+        checkFrequencyComponent(name);
+        setFrequency(direction, channel, frequency, args);
+        dsp.reset(frequency);
+        return;
+    }
+    if (!std::isfinite(frequency))
+        throw std::runtime_error("plutosky: the frequency offset must be a number");
+    if (dsp.offset() == frequency) return;
+    const double from = getFrequency(direction, channel);
+    const double to = dsp.target(from, frequency, minFrequencyHz_, maxFrequencyHz_);
+    if (!dsp.moves(from, to)) return;
+    setFrequency(direction, channel, to, args);
+    dsp.moved(from, getFrequency(direction, channel), to);
 }
 
 double SoapyPlutoSky::getFrequency(const int direction, const size_t channel,
                                    const std::string &name) const
 {
+    if (!uhdCompatibility_)
+    {
+        checkFrequencyComponent(name);
+        return getFrequency(direction, channel);
+    }
+    std::lock_guard<std::mutex> lock(uhdMutex_);
+    const UhdDspFrequency &dsp = uhdDsp(direction, channel);
+    if (name == kUhdDspComponent) return dsp.offset();
     checkFrequencyComponent(name);
-    return getFrequency(direction, channel);
+    return dsp.nominalLo(getFrequency(direction, channel));
 }
 
 SoapySDR::RangeList SoapyPlutoSky::getFrequencyRange(const int direction, const size_t channel,
                                                      const std::string &name) const
 {
+    // UHD adds this range to the LO's. The offset does not reach further.
+    if (uhdCompatibility_ && name == kUhdDspComponent)
+        return SoapySDR::RangeList(1, SoapySDR::Range(0.0, 0.0));
     checkFrequencyComponent(name);
     return getFrequencyRange(direction, channel);
 }
@@ -537,7 +649,19 @@ SoapySDR::RangeList SoapyPlutoSky::getSampleRateRange(const int, const size_t) c
 
 void SoapyPlutoSky::setBandwidth(const int direction, const size_t channel, const double bw)
 {
-    control_->setBandwidth(protoDirection(direction), channel, integerHz32(bw, "bandwidth"));
+    double wanted = bw;
+    if (uhdCompatibility_)
+    {
+        // GNU Radio's blocks have 0 for the filter that the device has by default.
+        if (bw == 0.0) return;
+        // A USRP takes the nearest bandwidth it has.
+        wanted = std::min(maxBandwidthHz_, std::max(minBandwidthHz_, bw));
+        if (wanted != bw)
+            SoapySDR::logf(SOAPY_SDR_WARNING,
+                           "plutosky: a bandwidth of %.0f Hz is out of range, %.0f Hz is set", bw,
+                           wanted);
+    }
+    control_->setBandwidth(protoDirection(direction), channel, integerHz32(wanted, "bandwidth"));
 }
 
 double SoapyPlutoSky::getBandwidth(const int direction, const size_t channel) const
@@ -599,6 +723,8 @@ std::vector<std::string> SoapyPlutoSky::listTimeSources(void) const
 
 void SoapyPlutoSky::setTimeSource(const std::string &source)
 {
+    // On a USRP, "none" is a clock that no pulse sets, as the board's is.
+    if (uhdCompatibility_ && source == "none") return;
     if (source != kInternalSource)
     {
         throw std::runtime_error("plutosky: time source " + source + " is not available");
@@ -708,6 +834,10 @@ void SoapyPlutoSky::setHardwareTime(const long long timeNs, const std::string &w
         for (const auto &item : takePlayedBursts(stream.get(), std::numeric_limits<uint64_t>::max(),
                                                  playedTicks, rates))
             pushStatus(stream.get(), item.code, item.flags, item.timeNs);
+        {
+            std::lock_guard<std::mutex> lock(stream->statusMutex);
+            stream->underflowTicks = stream->gapEndTicks = 0;
+        }
         // The clock can change twice between two writes.
         raiseTo(stream->txPlayedTicks, playedTicks);
         raiseTo(stream->txStaleTicks, std::max(playedTicks, newTicks));

@@ -50,7 +50,8 @@ inline uint64_t rxBoardTicks(long long clientTicks, long long offsetTicks)
     return ticks < 0 ? 0 : static_cast<uint64_t>(ticks);
 }
 
-// UHD opens a device with the arguments find returned, not the ones it was given.
+// A program may search first and open what was found, without the arguments it
+// searched with.
 inline void keepRxTimeOffsetArg(DeviceArgs &found, const DeviceArgs &args)
 {
     const auto arg = args.find(kRxTimeOffsetArg);

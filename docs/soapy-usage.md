@@ -353,20 +353,8 @@ SoapySDR device on another computer.
 
 ### UHD programs
 
-Programs written for UHD can use the board through SoapyUHD, with device arguments such as
-`type=soapy,driver=plutosky`.
-
-- `CS16` samples then fill all 16 bits, as UHD programs expect.
-- The over-the-wire format of the program selects `wire`: `sc8` gives `cs8`, and `sc12` gives
-  `cs12`. With UHD's default, `sc16`, the `wire` of the device arguments counts.
-- They cannot set a gain. SoapyUHD passes on named gain stages only, and the module lists
-  none, because the transceiver has one overall gain per channel. The gain range reads as 0
-  to 0 dB, and a gain request changes nothing and reports no error.
-- Some programs look for a certain model. The device argument `hardware` sets the name that
-  they see, `B200` or `B210` for osmo-trx, for example.
-- `tools/rx_delay_measure.py` measures the delay from transmit to receive and the
-  `rx_time_offset_ns` that matches a reference device such as osmo-trx's B200. It leaves the
-  receive channel in manual gain.
+Programs written for UHD can use the board through SoapyUHD, with the device arguments
+`type=soapy,driver=plutosky`. [uhd.md](uhd.md) describes how.
 
 ## Troubleshooting
 
@@ -454,7 +442,7 @@ one.
 | `rx_time_offset_ns` | 0 | Subtracted from receive timestamps, rounded to whole samples |
 | `duplex_tx_rate_limit_sps` | 10 MS/s | Highest rate at which transmit packets are sent while receive is active |
 | `tx_only_rate_limit_sps` | 36 MS/s | The same without a receive stream |
-| `hardware` | Serial of the board | Name that a UHD application sees |
+| `hardware` | Serial of the board, or `PlutoSky R1` through UHD | Name of the hardware that a program sees |
 
 Without `addr`, the module opens the first board that answers, or with `serial` the first
 one that has that serial.

@@ -20,7 +20,8 @@ inline std::string hardwareKey(const DeviceArgs &args, const std::string &serial
     return serial.empty() ? std::string(kDefaultHardwareKey) : serial;
 }
 
-// UHD opens a device with the arguments find returned, not the ones it was given.
+// A program may search first and open what was found, without the arguments it
+// searched with.
 inline void keepHardwareArg(DeviceArgs &found, const DeviceArgs &args)
 {
     const auto hardware = args.find(kHardwareArg);

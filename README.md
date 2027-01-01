@@ -57,7 +57,9 @@ Gigabit Ethernet port, and a dummy load or an attenuator for each of the two tra
 
 In a program that supports SoapySDR, use the device `driver=plutosky`.
 [docs/soapy-usage.md](docs/soapy-usage.md) has a first program and explains sample rates,
-gain, transmit and what to do when something does not work.
+gain, transmit and what to do when something does not work. Programs written for UHD, such as
+GNU Radio's USRP blocks, can use the board through SoapyUHD:
+[docs/uhd.md](docs/uhd.md) describes how.
 
 > **Security:** the board has no access control. Whoever reaches it over the network can
 > use its transmitter, and its login is the vendor's, `root` with the password `analog`. A

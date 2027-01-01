@@ -7,6 +7,8 @@ set(PLUTOSKY_TESTS
     test_time
     test_serial_alias
     test_hardware_key
+    test_parse
+    test_uhd_controls
     test_rx_time_offset
     test_status_log
     test_ranges

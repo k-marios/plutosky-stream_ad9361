@@ -9,6 +9,7 @@
 #include "Vita.hpp"
 #include "TxLateness.hpp"
 #include "TxPacer.hpp"
+#include "UhdControls.hpp"
 
 #include <SoapySDR/Device.hpp>
 #include <SoapySDR/Types.hpp>
@@ -35,6 +36,8 @@ static const size_t kDefaultRxQueuePackets = 1024;
 static const size_t kMaxDatagramBytes = 9216;
 static const int kRxSocketBufferBytes = 16 * 1024 * 1024;
 static const size_t kMaxStatusItems = 64;
+// As many as a USRP keeps for a program that reads them only now and then.
+static const size_t kMaxUhdStatusItems = 1000;
 static const char *const kFrequencyComponent = "RF";
 static const char *const kInternalSource = "internal";
 static const char *const kTimePps = "PPS";
@@ -61,6 +64,8 @@ struct StatusItem {
     int code = 0;
     int flags = 0;
     long long timeNs = 0;
+    // The channels of the stream it is about, by their place in it. 0 for all.
+    size_t chanMask = 0;
 };
 
 struct TxBurstEnd
@@ -134,6 +139,10 @@ struct PlutoSkyStream {
     bool burstLimited = false;
     size_t burstRemaining = 0;
     bool burstStopPending = false;
+    // For UHD programs: the stream was stopped with nothing left to read, and the
+    // next read still has to say that it ended.
+    bool endOfBurstDue = false;
+    bool replacedWarned = false;
 
     // Transmit side. A write holds txWriteMutex, so that deactivating the
     // stream only ends its burst when no write is in progress.
@@ -144,6 +153,8 @@ struct PlutoSkyStream {
     bool txTicksValid = false;
     // The application gave the burst its time, so its samples keep theirs.
     bool txBurstTimed = false;
+    // Every packet of the open burst so far was sent after its time.
+    bool txBurstAllLate = false;
     // How long the writes of such a burst have been late, and when a late packet
     // was last sent.
     TxLateness txLateness;
@@ -218,8 +229,9 @@ struct PlutoSkyStream {
     bool closing = false;
     uint64_t parkGeneration = 0;
     std::thread parkThread;
-    // Steady-clock milliseconds of the last write, and whether the module
-    // stopped the stream because writes stopped while it ran.
+    // Steady-clock milliseconds of the last write, and whether the stream on the
+    // board waits for the next write to start it: the module stopped it because
+    // writes stopped while it ran, or a UHD program has activated it.
     std::atomic<int64_t> txLastWriteMs{0};
     std::atomic<bool> txStarvedStop{false};
 
@@ -235,6 +247,15 @@ struct PlutoSkyStream {
     uint64_t lastUnderrun = 0;
     uint64_t lastOverflow = 0;
     uint64_t lastGaps = 0;
+    // What a UHD program knows about gaps in what it transmits: whether the last
+    // report was an underflow and how much had played then, when the last one it was
+    // told of happened, and until when the last gap lasts that the module made
+    // itself. The time of the last report tells which gap an underflow belongs to.
+    bool underflowTold = false;
+    uint64_t underflowConsumed = 0;
+    uint64_t underflowTicks = 0;
+    uint64_t gapEndTicks = 0;
+    uint64_t reportTicks = 0;
     StatusLogLimiter timingLog{kStatusLogIntervalMs};
     StatusLogLimiter lossLog{kStatusLogIntervalMs};
 
@@ -403,6 +424,9 @@ private:
     void expectClockStep(bool requested);
     void setRates(const SampleRates &rates) const;
     static Direction protoDirection(int direction);
+    void applyUhdArgs(const SoapySDR::Kwargs &args);
+    void checkGainElement(const std::string &name) const;
+    UhdDspFrequency &uhdDsp(int direction, size_t channel) const;
     void onStatus(const plutosky::v1::StatusTick &tick);
     void onStreamStatus(const plutosky::v1::StreamStatus &status, uint64_t ticks,
                         const SampleRates &rates);
@@ -421,12 +445,17 @@ private:
                           int flags, long long timeNs, long timeoutUs, bool flushHeld = false);
     uint64_t untimedStartTicks(const PlutoSkyStream *stream, const SampleRates &rates);
     bool skipLatePacket(PlutoSkyStream *stream, const SampleRates &rates, double boardTicks,
-                        double shortLeadTicks, bool startsWrite, bool endOfBurst);
+                        double shortLeadTicks, bool startsWrite, bool goesOn, bool endOfBurst);
     int startStream(SoapySDR::Stream *handle, int flags, long long timeNs, size_t numElems,
                     bool ownsWriter);
     static void resetTxWriter(PlutoSkyStream *stream);
     int sendHeldBefore(SoapySDR::Stream *handle, uint64_t ticks, long timeoutUs);
-    void endQueuedBurst(PlutoSkyStream *stream);
+    bool endQueuedBurst(PlutoSkyStream *stream);
+    bool startsOnWrite(PlutoSkyStream *stream, bool ownsWriter);
+    void playOutQueuedBursts(PlutoSkyStream *stream);
+    void pushBurstAck(PlutoSkyStream *stream, uint64_t endTicks);
+    void pushGap(PlutoSkyStream *stream, const SampleRates &rates, uint64_t fromTicks,
+                 uint64_t toTicks);
     void parkOrStopStream(PlutoSkyStream *stream);
     static void discardQueuedBursts(PlutoSkyStream *stream);
     std::chrono::steady_clock::time_point queuedBurstsEnd(const PlutoSkyStream *stream) const;
@@ -477,7 +506,14 @@ private:
     std::string chip_;
     std::string hardwareKey_;
     long long rxTimeOffsetNs_ = 0;
+    // Opened through UHD. What only such programs get is described in
+    // UhdControls.hpp and where this is tested.
     bool uhdCompatibility_ = false;
+    mutable std::mutex uhdMutex_;
+    // The receive channels on which the program itself turned automatic gain on.
+    std::vector<bool> uhdAgc_;
+    mutable std::vector<UhdDspFrequency> uhdRxDsp_;
+    mutable std::vector<UhdDspFrequency> uhdTxDsp_;
     size_t numChannels_ = 1;
     double minFrequencyHz_ = 70e6;
     double maxFrequencyHz_ = 6e9;

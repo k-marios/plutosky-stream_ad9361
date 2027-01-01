@@ -5,6 +5,8 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
+#include <locale>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -24,15 +26,18 @@ inline long long parseInteger(const std::string &text, const char *what, long lo
     return value;
 }
 
-// Parses a whole finite floating-point number. Throws std::runtime_error.
+// Parses a whole finite floating-point number with a decimal point, whatever the
+// program's locale has there. Throws std::runtime_error.
 inline double parseFiniteDouble(const std::string &text, const char *what)
 {
     if (text.empty() || text.find_first_of(" \t\r\n") != std::string::npos)
         throw std::runtime_error(std::string("invalid ") + what + " \"" + text + "\"");
-    errno = 0;
-    char *end = nullptr;
-    const double value = std::strtod(text.c_str(), &end);
-    if (errno == ERANGE || end == text.c_str() || *end != '\0' || !std::isfinite(value))
+    std::istringstream stream(text);
+    stream.imbue(std::locale::classic());
+    double value = 0.0;
+    stream >> value;
+    if (stream.fail() || stream.peek() != std::istringstream::traits_type::eof()
+        || !std::isfinite(value))
         throw std::runtime_error(std::string("invalid ") + what + " \"" + text + "\"");
     return value;
 }

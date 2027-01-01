@@ -3,8 +3,10 @@
 #include "Parse.hpp"
 #include "RxTimeOffset.hpp"
 #include "StreamArgs.hpp"
+#include "UhdControls.hpp"
 #include "UhdSerial.hpp"
 
+#include <SoapySDR/Logger.hpp>
 #include <SoapySDR/Registry.hpp>
 
 namespace PlutoSky {
@@ -12,7 +14,9 @@ namespace PlutoSky {
 static bool isUhdLookup(const SoapySDR::Kwargs &args)
 {
     const auto type = args.find("type");
-    // SoapyUHD uses the marker for broad discovery and type=soapy for opening.
+    // SoapyUHD adds the marker when it searches without a driver, and type=soapy to
+    // what it opens. A search with a driver and without that type looks like one of
+    // a SoapySDR program and gets the board's own serial.
     return (type != args.end() && type->second == "soapy")
         || args.count("soapy_uhd_no_deeper") != 0;
 }
@@ -22,7 +26,18 @@ static void addSerial(SoapySDR::Kwargs &found, const SoapySDR::Kwargs &args,
 {
     const bool uhd = isUhdLookup(args);
     found["serial"] = uhd ? uhdSerialAlias(serial) : serial;
-    if (uhd) found["plutosky_serial"] = serial;
+    if (!uhd) return;
+    found["plutosky_serial"] = serial;
+    found[kUhdResourceArg] = uhdResource(serial, found["addr"], found["port"]);
+}
+
+/// Says why a UHD program that asked for this driver finds nothing. UHD itself says
+/// only that there is no device.
+static void explainNotFound(const SoapySDR::Kwargs &args, const std::string &reason)
+{
+    const auto driver = args.find("driver");
+    if (isUhdLookup(args) && driver != args.end() && driver->second == kDriverKey)
+        SoapySDR::log(SOAPY_SDR_WARNING, reason);
 }
 
 /// The name a program shows for a board, the same however the board was found.
@@ -38,6 +53,13 @@ static SoapySDR::KwargsList findPlutoSky(const SoapySDR::Kwargs &args)
     const auto driver = args.find("driver");
     if (driver != args.end() && driver->second != kDriverKey) return results;
 
+    if (isUhdLookup(args) && namesSeveralBoards(args))
+    {
+        explainNotFound(args, "plutosky: one UHD device holds one board, so give addr or serial "
+                              "without a number");
+        return results;
+    }
+
     const auto serialArg = args.find("serial");
     const std::string wantedSerial = serialArg != args.end() ? serialArg->second : std::string();
 
@@ -52,8 +74,9 @@ static SoapySDR::KwargsList findPlutoSky(const SoapySDR::Kwargs &args)
             {
                 port = static_cast<int>(parseInteger(portArg->second, "port", 1, 65535));
             }
-            catch (const std::exception &)
+            catch (const std::exception &error)
             {
+                explainNotFound(args, std::string("plutosky: ") + error.what());
                 return results;
             }
         }
@@ -61,7 +84,12 @@ static SoapySDR::KwargsList findPlutoSky(const SoapySDR::Kwargs &args)
         {
             ControlClient probe(addrArg->second, port);
             const std::string serial = probe.info().serial;
-            if (!serialMatches(wantedSerial, serial)) return results;
+            if (!serialMatches(wantedSerial, serial))
+            {
+                explainNotFound(args, "plutosky: the board at " + addrArg->second + " has serial " + serial
+                                          + ", not " + wantedSerial);
+                return results;
+            }
             SoapySDR::Kwargs found;
             found["driver"] = kDriverKey;
             found["addr"] = addrArg->second;
@@ -73,9 +101,10 @@ static SoapySDR::KwargsList findPlutoSky(const SoapySDR::Kwargs &args)
             keepStreamArgs(found, args);
             results.push_back(found);
         }
-        catch (const std::exception &)
+        catch (const std::exception &error)
         {
             // An unreachable explicit address is simply not a match.
+            explainNotFound(args, error.what());
         }
         return results;
     }
@@ -89,8 +118,9 @@ static SoapySDR::KwargsList findPlutoSky(const SoapySDR::Kwargs &args)
             discoveryPort = static_cast<int>(
                 parseInteger(discoveryArg->second, "discovery_port", 1, 65535));
         }
-        catch (const std::exception &)
+        catch (const std::exception &error)
         {
+            explainNotFound(args, std::string("plutosky: ") + error.what());
             return results;
         }
     }
@@ -116,6 +146,11 @@ static SoapySDR::KwargsList findPlutoSky(const SoapySDR::Kwargs &args)
         results.push_back(found);
     }
 
+    if (results.empty())
+        explainNotFound(args, wantedSerial.empty()
+                                  ? std::string("plutosky: no board answered the search")
+                                  : "plutosky: no board with serial " + wantedSerial
+                                        + " answered the search");
     return results;
 }
 

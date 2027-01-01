@@ -14,7 +14,8 @@ inline bool isStreamArgument(const std::string &key)
         || key == "duplex_tx_rate_limit_sps" || key == "tx_only_rate_limit_sps";
 }
 
-// UHD opens a device with the arguments find returned, not the ones it was given.
+// A program may search first and open what was found, without the arguments it
+// searched with.
 inline void keepStreamArgs(DeviceArgs &found, const DeviceArgs &args)
 {
     for (const auto &arg : args)

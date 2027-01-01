@@ -8,6 +8,7 @@
 |---|---|
 | [install-sd.md](install-sd.md) | Writing the SD card, first start, address, settings, log |
 | [soapy-usage.md](soapy-usage.md) | The SoapySDR module: first program, rates, gain, transmit, troubleshooting |
+| [uhd.md](uhd.md) | Programs written for UHD: installation, gain, streams, differences from a USRP |
 | [security.md](security.md) | Who can reach the board, and how to restrict it |
 | [board.md](board.md) | Photo of the board, ports and switches, transmit amplifiers, Ethernet |
 
