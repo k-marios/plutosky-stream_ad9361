@@ -117,6 +117,8 @@ Rules for setting a rate:
 - `setSampleRate` sets its direction for both channels. A rate cannot change while a
   stream runs, but setting the rate already in force is accepted. So an application can
   set the rate again each time it starts a direction.
+- A new rate takes three to four seconds to set, because the board calibrates, and up to
+  twice that when both directions change.
 - Receive and transmit rates may differ when a rate from 520.834 kS/s to 15.36 MS/s is a
   whole multiple of both and at most 32 times each. 7.68 MS/s receive goes with 15.36 MS/s
   transmit, for example, and with 15.36 MS/s in one direction the other needs at least

@@ -107,6 +107,8 @@ The gain of both directions is called `PGA`.
 - Timed commands are not supported. A frequency or gain change applies at once, and the
   module warns about it once. Receive starts and transmit bursts at a set time work.
 - The rate cannot change while a stream runs, in either direction. Stop the streams first.
+  A new rate takes three to four seconds to set, because the board calibrates, and up to
+  twice that when a program changes both directions.
 - A receive command replaces the one before it, also when that one is still waiting for its
   time. Read all samples of one command before you give the next.
 - A receive start whose time has passed starts at once, without a late-command error. The
