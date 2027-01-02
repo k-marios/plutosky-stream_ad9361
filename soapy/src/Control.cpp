@@ -33,6 +33,8 @@ static const uint32_t kMaxChannels = 2;
 // of the link that it rides out does not end the session here either.
 static const int kKeepaliveTimeMs = 4000;
 static const int kKeepaliveTimeoutMs = 8000;
+// From a request that fails on a broken connection until the session ends as well.
+static const auto kSessionLossDelay = std::chrono::milliseconds(200);
 
 static void setTimeout(int sock, int option, long timeoutUs)
 {
@@ -322,22 +324,49 @@ std::unique_ptr<grpc::ClientContext> ControlClient::callContext(bool session)
     context->set_deadline(std::chrono::system_clock::now() + std::chrono::microseconds(timeoutUs_));
     if (session)
     {
-        const std::string sessionId = ensureSession();
-        context->AddMetadata(kSessionMetadataKey, sessionId);
+        context->AddMetadata(kSessionMetadataKey, ensureSession().id);
     }
     return context;
+}
+
+void ControlClient::streamCall(const SessionRef &session, const char *op,
+                               const std::function<grpc::Status(grpc::ClientContext *)> &call,
+                               const bool awaitLoss)
+{
+    const auto context = callContext(false);
+    context->AddMetadata(kSessionMetadataKey, session.id);
+    {
+        std::lock_guard<std::mutex> lock(streamCallsMutex_);
+        if (!sessionOpen(session)) throw SessionLostError();
+        streamCalls_.insert(context.get());
+    }
+    const grpc::Status status = call(context.get());
+    bool lost = false;
+    {
+        std::unique_lock<std::mutex> lock(streamCallsMutex_);
+        streamCalls_.erase(context.get());
+        const auto gone = [&] { return !sessionOpen(session); };
+        // The request can notice a broken connection just before the session does.
+        const bool broken = status.error_code() == grpc::StatusCode::UNAVAILABLE
+                         || status.error_code() == grpc::StatusCode::UNKNOWN;
+        lost = broken && awaitLoss
+            ? streamCallsCv_.wait_for(lock, kSessionLossDelay, gone) : gone();
+    }
+    if (!status.ok() && lost) throw SessionLostError();
+    check(status, op);
 }
 
 // The first call that changes the radio or a stream opens the session, so a
 // client that only reads never takes radio control. A session whose stream
 // ended is replaced here.
-std::string ControlClient::ensureSession()
+SessionRef ControlClient::ensureSession()
 {
     std::lock_guard<std::mutex> lock(sessionMutex_);
-    if (sessionAlive_.load()) return sessionId_;
+    if (sessionAlive_.load()) return {sessionNumber_.load(), sessionId_};
 
-    // Retire a session whose reader has ended. sessionLoop only takes the
-    // handler lock, so joining it while holding sessionMutex_ cannot deadlock.
+    // Retire a session whose reader has ended. sessionLoop only takes the handler
+    // lock and the one of the stream requests, and nothing waits for sessionMutex_
+    // with either, so joining it here cannot deadlock.
     if (sessionThread_.joinable()) sessionThread_.join();
     if (session_)
     {
@@ -349,14 +378,13 @@ std::string ControlClient::ensureSession()
 
     const std::vector<unsigned> before = taskThreads();
     sessionContext_.reset(new grpc::ClientContext);
-    session_ = stub_->Session(sessionContext_.get());
     plutosky::v1::SessionCommand start;
     start.mutable_start()->set_client(kClientName);
     plutosky::v1::SessionEvent opened;
 
     // The Session stream has no deadline: it must stay open for the life of
-    // the device. Watch only the set-up reply, cancelling the call if it does
-    // not arrive in time.
+    // the device. Watch only the set-up, which waits for the connection as well,
+    // cancelling the call if the reply does not arrive in time.
     const auto setupTimeout = std::chrono::microseconds(
         std::min(timeoutUs_, kSessionSetupTimeoutUs));
     std::mutex setupMutex;
@@ -371,6 +399,7 @@ std::string ControlClient::ensureSession()
             sessionContext_->TryCancel();
         }
     });
+    session_ = stub_->Session(sessionContext_.get());
     const bool answered = session_->Write(start) && session_->Read(&opened);
     const bool openedOk = answered && opened.has_opened();
     {
@@ -395,6 +424,7 @@ std::string ControlClient::ensureSession()
                                  + reason);
     }
     sessionId_ = opened.opened().session_id();
+    sessionNumber_.fetch_add(1);
     sessionLost_.store(false);
     sessionAlive_.store(true);
     sessionThread_ = std::thread(&ControlClient::sessionLoop, this);
@@ -402,7 +432,7 @@ std::string ControlClient::ensureSession()
     exclude.push_back(machThreadOf(sessionThread_));
     recordLibraryThreads(exclude);
     releaseThreads(before);
-    return sessionId_;
+    return {sessionNumber_.load(), sessionId_};
 }
 
 // Keeps the threads that appeared since `before`, other than those listed in
@@ -470,7 +500,14 @@ void ControlClient::sessionLoop()
     }
     const bool lost = !shuttingDown_.load();
     if (lost) sessionLost_.store(true);
-    sessionAlive_.store(false);
+    {
+        // On a silent board a request could wait for another connection until it
+        // times out.
+        std::lock_guard<std::mutex> lock(streamCallsMutex_);
+        sessionAlive_.store(false);
+        for (const auto context : streamCalls_) context->TryCancel();
+    }
+    streamCallsCv_.notify_all();
     if (!lost) return;
     std::function<void()> lossHandler;
     {
@@ -752,9 +789,11 @@ OpenedStream ControlClient::openStream(const OpenStreamParams &params)
     request.set_host_ip(params.hostIp);
     request.set_host_port(static_cast<uint32_t>(params.hostPort));
     plutosky::v1::OpenStreamReply reply;
-    auto context = callContext(true);
-    check(stub_->OpenStream(context.get(), request, &reply), "open_stream");
     OpenedStream opened;
+    auto context = callContext(false);
+    opened.session = ensureSession();
+    context->AddMetadata(kSessionMetadataKey, opened.session.id);
+    check(stub_->OpenStream(context.get(), request, &reply), "open_stream");
     opened.streamId = reply.stream_id();
     opened.dataPort = static_cast<int>(reply.data_port());
     opened.samplesPerPacket = reply.samples_per_packet();
@@ -762,32 +801,49 @@ OpenedStream ControlClient::openStream(const OpenStreamParams &params)
     return opened;
 }
 
-void ControlClient::startStream(int64_t streamId, bool timed, uint64_t atTicks)
+void ControlClient::setStreamTxGain(const SessionRef &session, size_t channel, double db,
+                                    bool mute)
+{
+    plutosky::v1::SetGainRequest request;
+    request.set_dir(plutosky::v1::DIRECTION_TX);
+    request.set_chan(static_cast<uint32_t>(channel));
+    request.set_db(db);
+    plutosky::v1::GainReply reply;
+    streamCall(session, "set_gain", [&](grpc::ClientContext *context) {
+        return stub_->SetGain(context, request, &reply);
+    }, !mute);
+}
+
+void ControlClient::startStream(const SessionRef &session, int64_t streamId, bool timed,
+                                uint64_t atTicks)
 {
     plutosky::v1::StartStreamRequest request;
     request.set_stream_id(static_cast<uint32_t>(streamId));
     if (timed) request.set_at_ticks(atTicks);
     plutosky::v1::Empty reply;
-    auto context = callContext(true);
-    check(stub_->StartStream(context.get(), request, &reply), "start_stream");
+    streamCall(session, "start_stream", [&](grpc::ClientContext *context) {
+        return stub_->StartStream(context, request, &reply);
+    });
 }
 
-void ControlClient::stopStream(int64_t streamId)
+void ControlClient::stopStream(const SessionRef &session, int64_t streamId)
 {
     plutosky::v1::StreamRef request;
     request.set_stream_id(static_cast<uint32_t>(streamId));
     plutosky::v1::Empty reply;
-    auto context = callContext(true);
-    check(stub_->StopStream(context.get(), request, &reply), "stop_stream");
+    streamCall(session, "stop_stream", [&](grpc::ClientContext *context) {
+        return stub_->StopStream(context, request, &reply);
+    });
 }
 
-void ControlClient::closeStream(int64_t streamId)
+void ControlClient::closeStream(const SessionRef &session, int64_t streamId)
 {
     plutosky::v1::StreamRef request;
     request.set_stream_id(static_cast<uint32_t>(streamId));
     plutosky::v1::Empty reply;
-    auto context = callContext(true);
-    check(stub_->CloseStream(context.get(), request, &reply), "close_stream");
+    streamCall(session, "close_stream", [&](grpc::ClientContext *context) {
+        return stub_->CloseStream(context, request, &reply);
+    });
 }
 
 }  // namespace PlutoSky

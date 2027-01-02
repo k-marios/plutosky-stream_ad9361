@@ -15,6 +15,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -143,6 +144,10 @@ def test_a_lost_session_is_reported_and_replaced(daemon):
 
             still_dead = device.writeStream(tx, [chunk], len(chunk), 0, 0, 100000)
             assert still_dead.ret == soapy.SOAPY_SDR_STREAM_ERROR
+
+            # No stream transmits, so the board does not get the gain yet.
+            device.setGain(soapy.SOAPY_SDR_TX, 0, 40)
+            assert device.getGain(soapy.SOAPY_SDR_TX, 0) == 0
 
             # The new session can open a new stream.
             fresh = device.setupStream(soapy.SOAPY_SDR_RX, soapy.SOAPY_SDR_CF32, [0])
@@ -401,6 +406,94 @@ def test_a_board_that_goes_silent_ends_the_streams(daemon):
         del device
     finally:
         daemon.process.send_signal(signal.SIGCONT)
+
+
+@pytest.mark.parametrize("first", ["rx", "tx"])
+def test_a_stream_closed_while_the_session_is_lost_opens_no_other(daemon, first):
+    # The module logs the loss before it tells the streams. The log handler holds it
+    # there until they are closed.
+    soapy = pytest.importorskip("SoapySDR")
+    messages, lost, closed = [], threading.Event(), threading.Event()
+
+    def handler(_, message):
+        messages.append(message)
+        if "control session lost" in message:
+            lost.set()
+            closed.wait(5.0)
+
+    device = soapy.Device(f"driver=plutosky,addr=127.0.0.1,port={daemon.port}")
+    streams = {"rx": device.setupStream(soapy.SOAPY_SDR_RX, soapy.SOAPY_SDR_CF32, [0]),
+               "tx": device.setupStream(soapy.SOAPY_SDR_TX, soapy.SOAPY_SDR_CF32, [0])}
+    for stream in streams.values():
+        device.activateStream(stream)
+    soapy.registerLogHandler(handler)
+    try:
+        daemon.process.kill()
+        assert lost.wait(10.0)
+        for name in sorted(streams, key=lambda name: name != first):
+            assert device.deactivateStream(streams[name]) == 0
+            device.closeStream(streams[name])
+    finally:
+        closed.set()
+        del device
+        soapy.registerLogHandler(None)
+    assert not [message for message in messages if "failed" in message]
+
+
+@pytest.mark.parametrize("during,request_name", [
+    ("activate", "get_hardware_time"), ("activate", "set_gain"),
+    ("deactivate", "set_gain"), ("park", "set_gain")])
+def test_a_session_lost_during_a_request_opens_no_other(tmp_path, during, request_name):
+    # A stream needs several requests to start or stop. The board dies during one of
+    # them, and the others must not open a session for a stream that is gone.
+    soapy = pytest.importorskip("SoapySDR")
+    messages, lost = [], threading.Event()
+
+    def handler(_, message):
+        messages.append(message)
+        if "control session lost" in message:
+            lost.set()
+
+    daemon = FakeDaemon(free_port(), str(tmp_path / "fake_daemon.log"),
+                        "--delay", f"{request_name}:1000")
+    waiting = "holding a request\n"
+
+    def kill_during_the_next(seen):
+        deadline = time.monotonic() + 10.0
+        while daemon.text().count(waiting) == seen and time.monotonic() < deadline:
+            time.sleep(0.01)
+        daemon.process.kill()
+
+    try:
+        device = soapy.Device(f"driver=plutosky,addr=127.0.0.1,port={daemon.port}")
+        tx = device.setupStream(soapy.SOAPY_SDR_TX, soapy.SOAPY_SDR_CF32, [0])
+        if during != "activate":
+            device.activateStream(tx)
+        killer = threading.Thread(target=kill_during_the_next,
+                                  args=(daemon.text().count(waiting),))
+        soapy.registerLogHandler(handler)
+        try:
+            killer.start()
+            if during == "activate":
+                with pytest.raises(RuntimeError, match="session was lost"):
+                    device.activateStream(tx)
+            else:
+                # An ended burst keeps the stream running for a while.
+                flags = soapy.SOAPY_SDR_END_BURST if during == "park" else 0
+                np = pytest.importorskip("numpy")
+                chunk = np.zeros(1000, dtype=np.complex64)
+                assert device.writeStream(tx, [chunk], len(chunk), flags).ret == len(chunk)
+                assert device.deactivateStream(tx) == 0
+            assert lost.wait(10.0)
+            device.closeStream(tx)
+        finally:
+            killer.join()
+            del device
+            soapy.registerLogHandler(None)
+    finally:
+        daemon.stop()
+    assert not [message for message in messages
+                if "control session:" in message or "stream" in message and "failed" in message]
 
 
 def test_an_idle_session_stays_open(daemon):

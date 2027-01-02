@@ -1,12 +1,18 @@
 // Session set-up and lifetime: a daemon that never answers SessionOpened is
 // cut off, and one that refuses the session is quoted, while a session that
 // opened stays alive past the set-up timeout until the client shuts it down.
+// Requests about a stream end with the session that opened it.
 
 #include "Check.hpp"
 #include "Control.hpp"
 
 #include <grpcpp/grpcpp.h>
 
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -18,7 +24,7 @@ using namespace PlutoSky;
 namespace {
 
 // What the service does with a session.
-enum class Behaviour { Open, Hang, Refuse, AnswerWrong, Report };
+enum class Behaviour { Open, Hang, Refuse, AnswerWrong, Report, EndOnStop, RefuseGain };
 
 const char *const kRefusal = "the daemon can serve at most 1 control sessions at once";
 
@@ -65,6 +71,11 @@ public:
             stream->Write(status);
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
+        while (behaviour_ == Behaviour::EndOnStop && !context->IsCancelled())
+        {
+            if (stops_.load() == sessions_.load()) return grpc::Status::OK;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
         // Keep the session open until the client closes it.
         while (stream->Read(&command)) {}
         return grpc::Status::OK;
@@ -73,15 +84,44 @@ public:
     grpc::Status SetGain(grpc::ServerContext *, const plutosky::v1::SetGainRequest *request,
                          plutosky::v1::GainReply *response) override
     {
+        if (behaviour_ == Behaviour::RefuseGain)
+            return grpc::Status(grpc::StatusCode::UNAVAILABLE, "the radio does not answer");
         response->set_db(request->db());
         return grpc::Status::OK;
     }
 
+    grpc::Status OpenStream(grpc::ServerContext *, const plutosky::v1::OpenStreamRequest *,
+                            plutosky::v1::OpenStreamReply *response) override
+    {
+        response->set_stream_id(7);
+        return grpc::Status::OK;
+    }
+
+    // Ends the session with EndOnStop, and never answers.
+    grpc::Status StopStream(grpc::ServerContext *context, const plutosky::v1::StreamRef *,
+                            plutosky::v1::Empty *) override
+    {
+        stops_.fetch_add(1);
+        while (!context->IsCancelled())
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return grpc::Status::OK;
+    }
+
+    grpc::Status CloseStream(grpc::ServerContext *, const plutosky::v1::StreamRef *,
+                             plutosky::v1::Empty *) override
+    {
+        closes_.fetch_add(1);
+        return grpc::Status::OK;
+    }
+
     int sessions() const { return sessions_.load(); }
+    int closes() const { return closes_.load(); }
 
 private:
     Behaviour behaviour_;
     std::atomic<int> sessions_{0};
+    std::atomic<int> stops_{0};
+    std::atomic<int> closes_{0};
 };
 
 class TestServer {
@@ -154,6 +194,91 @@ static void testHangingSessionSetupTimesOut()
     CHECK(elapsedMs >= 200 && elapsedMs < 2000);
 }
 
+// A board that has gone silent does not even answer a new connection. Here a socket
+// that nobody reads takes the place of the server.
+static void testSilentBoardTimesOut()
+{
+    std::unique_ptr<TestServer> server(new TestServer(Behaviour::Open));
+    CHECK(server->ok());
+    ControlClient client("127.0.0.1", server->port(), 300000);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(static_cast<uint16_t>(server->port()));
+    server.reset();
+    const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    const int reuse = 1;
+    ::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    CHECK_EQ(::bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+    CHECK_EQ(::listen(listener, 8), 0);
+
+    long long elapsedMs = 0;
+    const std::string message = setupFailure(client, elapsedMs);
+    CHECK(message.find("no answer in time") != std::string::npos);
+    CHECK(elapsedMs >= 200 && elapsedMs < 2000);
+    ::close(listener);
+}
+
+template <typename Call>
+static bool saysSessionLost(const Call &call)
+{
+    try { call(); }
+    catch (const SessionLostError &) { return true; }
+    catch (const std::exception &) {}
+    return false;
+}
+
+static void testStreamRequestsEndWithTheirSession()
+{
+    TestServer server(Behaviour::EndOnStop);
+    CHECK(server.ok());
+    ControlClient client("127.0.0.1", server.port(), 10000000);
+    OpenStreamParams params;
+    params.format = "cs12";
+    const OpenedStream old = client.openStream(params);
+    CHECK(client.sessionOpen(old.session));
+
+    // The session ends while the request waits for its answer.
+    const auto started = std::chrono::steady_clock::now();
+    CHECK(saysSessionLost([&] { client.stopStream(old.session, old.streamId); }));
+    CHECK(std::chrono::steady_clock::now() - started < std::chrono::seconds(3));
+    CHECK(!client.sessionOpen(old.session));
+    CHECK(saysSessionLost([&] { client.setStreamTxGain(old.session, 0, 0.0, false); }));
+    CHECK(saysSessionLost([&] { client.startStream(old.session, old.streamId, false, 0); }));
+    CHECK_EQ(server.service().sessions(), 1);
+
+    // A stream of the next session can have the same number.
+    const OpenedStream next = client.openStream(params);
+    CHECK_EQ(next.streamId, old.streamId);
+    CHECK(saysSessionLost([&] { client.closeStream(old.session, old.streamId); }));
+    CHECK_EQ(server.service().closes(), 0);
+    client.closeStream(next.session, next.streamId);
+    CHECK_EQ(server.service().closes(), 1);
+    CHECK_EQ(server.service().sessions(), 2);
+}
+
+static void testFailedMuteDoesNotHoldUpTheStop()
+{
+    TestServer server(Behaviour::RefuseGain);
+    CHECK(server.ok());
+    ControlClient client("127.0.0.1", server.port(), 10000000);
+    OpenStreamParams params;
+    params.format = "cs12";
+    const OpenedStream opened = client.openStream(params);
+    // The fastest of a few, so that a busy computer does not count.
+    auto fastest = std::chrono::steady_clock::duration::max();
+    for (int attempt = 0; attempt < 10; attempt++)
+    {
+        const auto started = std::chrono::steady_clock::now();
+        std::string message;
+        try { client.setStreamTxGain(opened.session, 0, 0.0, true); }
+        catch (const std::exception &error) { message = error.what(); }
+        fastest = std::min(fastest, std::chrono::steady_clock::now() - started);
+        CHECK_STR(message, "plutosky: set_gain: the radio does not answer");
+    }
+    CHECK(fastest < std::chrono::milliseconds(100));
+}
+
 static void testRefusedSessionTellsTheReason()
 {
     TestServer server(Behaviour::Refuse);
@@ -221,6 +346,9 @@ int main()
     testControlTargetBracketsIpv6();
     testSessionStaysAlivePastSetupTimeout();
     testHangingSessionSetupTimesOut();
+    testSilentBoardTimesOut();
+    testStreamRequestsEndWithTheirSession();
+    testFailedMuteDoesNotHoldUpTheStop();
     testRefusedSessionTellsTheReason();
     testUnexpectedFirstAnswerEndsTheSetup();
     testNoHandlerRunsAfterShutdown();

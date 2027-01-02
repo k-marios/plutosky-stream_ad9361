@@ -8,10 +8,12 @@
 #include <grpcpp/grpcpp.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -92,7 +94,14 @@ struct HardwareState {
     std::vector<int16_t> firTaps;
 };
 
+// A session of this client. A stream ends with the session that opened it.
+struct SessionRef {
+    uint64_t number = 0;
+    std::string id;
+};
+
 struct OpenedStream {
+    SessionRef session;
     int64_t streamId = -1;
     int dataPort = 0;
     size_t samplesPerPacket = 0;
@@ -129,6 +138,15 @@ struct SampleRates
     uint32_t txDelayTicks = 0;
 };
 
+// The session of a stream has ended, and the stream with it.
+class SessionLostError : public std::runtime_error
+{
+public:
+    SessionLostError()
+        : std::runtime_error("plutosky: the control session was lost; close and reopen the stream")
+    {}
+};
+
 class ControlClient {
 public:
     ControlClient(const std::string &addr, int port, long timeoutUs = kDefaultRequestTimeoutUs);
@@ -163,10 +181,16 @@ public:
     HardwareState setHardware(const HardwareState &state);
     Sensors sensors();
     OpenedStream openStream(const OpenStreamParams &params);
+    // The requests about a stream take its session. Once that is lost they throw
+    // SessionLostError at once, also while they wait for an answer, and never open
+    // another one.
+    // A mute that fails does not wait for the session to end as well, since the stop
+    // that follows it is urgent.
+    void setStreamTxGain(const SessionRef &session, size_t channel, double db, bool mute);
     // atTicks is honored for receive streams. Zero with timed false starts at once.
-    void startStream(int64_t streamId, bool timed, uint64_t atTicks);
-    void stopStream(int64_t streamId);
-    void closeStream(int64_t streamId);
+    void startStream(const SessionRef &session, int64_t streamId, bool timed, uint64_t atTicks);
+    void stopStream(const SessionRef &session, int64_t streamId);
+    void closeStream(const SessionRef &session, int64_t streamId);
 
     // Called from the session thread with every status tick.
     void setStatusHandler(std::function<void(const plutosky::v1::StatusTick &)> handler);
@@ -174,6 +198,10 @@ public:
     void setSessionLostHandler(std::function<void()> handler);
     // True while the last opened session has ended and has not been replaced.
     bool sessionLost() const { return sessionLost_.load(); }
+    bool sessionOpen(const SessionRef &session) const
+    {
+        return sessionAlive_.load() && session.number == sessionNumber_.load();
+    }
 
     const BoardInfo &info() const { return info_; }
     const std::string &addr() const { return addr_; }
@@ -191,7 +219,10 @@ public:
 
 private:
     std::unique_ptr<grpc::ClientContext> callContext(bool session);
-    std::string ensureSession();
+    SessionRef ensureSession();
+    void streamCall(const SessionRef &session, const char *op,
+                    const std::function<grpc::Status(grpc::ClientContext *)> &call,
+                    bool awaitLoss = true);
     void sessionLoop();
     void check(const grpc::Status &status, const char *op);
     void recordLibraryThreads(const std::vector<unsigned> &before);
@@ -205,6 +236,7 @@ private:
 
     std::mutex sessionMutex_;
     std::string sessionId_;
+    std::atomic<uint64_t> sessionNumber_{0};
     std::atomic<bool> sessionAlive_{false};
     std::atomic<bool> sessionLost_{false};
     std::atomic<bool> shuttingDown_{false};
@@ -212,6 +244,11 @@ private:
     std::unique_ptr<grpc::ClientReaderWriter<plutosky::v1::SessionCommand,
                                              plutosky::v1::SessionEvent>> session_;
     std::thread sessionThread_;
+
+    // The requests about streams that wait for an answer. Held while the session ends.
+    std::mutex streamCallsMutex_;
+    std::condition_variable streamCallsCv_;
+    std::set<grpc::ClientContext *> streamCalls_;
 
     std::mutex threadsMutex_;
     std::vector<unsigned> libraryThreads_;

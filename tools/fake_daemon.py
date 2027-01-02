@@ -1238,7 +1238,9 @@ class FakeDaemon:
             with self.control if needs_session else contextlib.nullcontext():
                 if needs_session:
                     self.claim_control(session, op)
-                time.sleep(self.delay_s.get(op, 0.0))
+                if op in self.delay_s:
+                    log(self.verbose, "holding a request")
+                    time.sleep(self.delay_s[op])
                 result = getattr(self, "op_" + op)(session, control.to_dict(request))
         except (ValueError, KeyError) as error:
             log(self.verbose, "error on %s: %s" % (op, error))

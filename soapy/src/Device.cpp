@@ -154,7 +154,7 @@ SoapyPlutoSky::SoapyPlutoSky(const SoapySDR::Kwargs &args)
                       "will be refused");
     }
     txGainDb_.assign(numChannels_, kTxGainMinDb);
-    txEnabled_.assign(numChannels_, false);
+    txSessions_.assign(numChannels_, SessionRef());
     uhdAgc_.assign(numChannels_, false);
     uhdRxDsp_.assign(numChannels_, UhdDspFrequency(1.0));
     uhdTxDsp_.assign(numChannels_, UhdDspFrequency(-1.0));
@@ -426,7 +426,7 @@ void SoapyPlutoSky::setGain(const int direction, const size_t channel, const dou
                                      ": the board has " + std::to_string(txGainDb_.size()));
         const double gain = std::round(value / kTxGainStepDb) * kTxGainStepDb;
         control_->setGain(plutosky::v1::DIRECTION_TX, channel,
-                          txEnabled_.at(channel) ? gain : kTxGainMinDb);
+                          control_->sessionOpen(txSessions_.at(channel)) ? gain : kTxGainMinDb);
         txGainDb_.at(channel) = gain;
         return;
     }
@@ -444,12 +444,12 @@ double SoapyPlutoSky::getGain(const int direction, const size_t channel) const
     return control_->gain(protoDirection(direction), channel);
 }
 
-void SoapyPlutoSky::setTxEnabled(size_t channel, bool enabled)
+void SoapyPlutoSky::setTxEnabled(const PlutoSkyStream &stream, size_t channel, bool enabled)
 {
     std::lock_guard<std::mutex> lock(txGainMutex_);
-    control_->setGain(plutosky::v1::DIRECTION_TX, channel,
-                      enabled ? txGainDb_.at(channel) : kTxGainMinDb);
-    txEnabled_.at(channel) = enabled;
+    control_->setStreamTxGain(stream.session, channel,
+                              enabled ? txGainDb_.at(channel) : kTxGainMinDb, !enabled);
+    txSessions_.at(channel) = enabled ? stream.session : SessionRef();
 }
 
 SoapySDR::Range SoapyPlutoSky::getGainRange(const int direction, const size_t) const

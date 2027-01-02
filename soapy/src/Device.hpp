@@ -110,6 +110,7 @@ struct PlutoSkyStream {
     size_t window = 0;
     size_t queueLimit = kDefaultRxQueuePackets;
     int64_t streamId = -1;
+    SessionRef session;
     int dataPort = 0;
     // Also cleared by the status thread when it parks a starved transmit stream.
     std::atomic<bool> active{false};
@@ -466,7 +467,7 @@ private:
     void stopParkedTxStream(PlutoSkyStream *stream, bool playQueued);
     void stopParkedTxStreams(bool playQueued);
     bool unparkedStreamRuns();
-    void setTxEnabled(size_t channel, bool enabled);
+    void setTxEnabled(const PlutoSkyStream &stream, size_t channel, bool enabled);
     std::shared_ptr<PlutoSkyStream> lookup(int64_t streamId);
     void forgetStream(const PlutoSkyStream &stream);
     void refreshSampleRate() const;
@@ -536,7 +537,8 @@ private:
     bool warnedCommandTime_ = false;
     mutable std::mutex txGainMutex_;
     std::vector<double> txGainDb_;
-    std::vector<bool> txEnabled_;
+    // The session of the stream that transmits on a channel. Empty without one.
+    std::vector<SessionRef> txSessions_;
 
     // Timestamps on the wire count at tickRateHz, not at either sample rate.
     mutable std::mutex ratesMutex_;

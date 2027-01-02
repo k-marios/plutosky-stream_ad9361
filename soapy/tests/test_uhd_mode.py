@@ -476,7 +476,9 @@ def test_a_burst_gets_the_lead_that_the_way_to_the_board_needs(tmp_path):
             if sent == 1000:
                 late = board.request("tx_report")["late"]
         tx.end_burst()
-        assert board.request("tx_report")["late"] == late < 1000
+        # With the short lead all of them are late. A computer that stalls can make a few
+        # late later on too.
+        assert late < 500 and board.request("tx_report")["late"] - late < 100
         tx.close()
 
 

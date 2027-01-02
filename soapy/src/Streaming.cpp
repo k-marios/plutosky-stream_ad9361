@@ -866,7 +866,8 @@ SoapySDR::Stream *SoapyPlutoSky::setupStream(const int direction, const std::str
             if (registered) device->forgetStream(*stream);
             if (daemonOpened)
             {
-                try { device->control_->closeStream(stream->streamId); }
+                try { device->control_->closeStream(stream->session, stream->streamId); }
+                catch (const SessionLostError &) {}
                 catch (const std::exception &error)
                 {
                     SoapySDR::logf(SOAPY_SDR_WARNING,
@@ -983,6 +984,7 @@ SoapySDR::Stream *SoapyPlutoSky::setupStream(const int direction, const std::str
     const OpenedStream opened = control_->openStream(params);
     SetupCleanup cleanup(this, stream);
     stream->streamId = opened.streamId;
+    stream->session = opened.session;
     cleanup.daemonOpened = true;
     stream->dataPort = opened.dataPort;
     stream->samplesPerPacket = opened.samplesPerPacket;
@@ -1008,6 +1010,10 @@ SoapySDR::Stream *SoapyPlutoSky::setupStream(const int direction, const std::str
         streams_.push_back(stream);
     }
     cleanup.registered = true;
+    // A session lost before that did not mark this stream.
+    if (!control_->sessionOpen(stream->session))
+        throw std::runtime_error("plutosky: the control session was lost while the stream was "
+                                 "set up; try again");
 
     // The daemon learns the host MAC from this datagram before it builds the header
     // template, so it must go out before the first start_stream.
@@ -1074,9 +1080,9 @@ void SoapyPlutoSky::closeStream(SoapySDR::Stream *handle)
 
     try
     {
-        if (!stream->sessionLost.load() && !control_->sessionLost())
-            control_->closeStream(stream->streamId);
+        control_->closeStream(stream->session, stream->streamId);
     }
+    catch (const SessionLostError &) {}
     catch (const std::exception &error)
     {
         SoapySDR::logf(SOAPY_SDR_WARNING, "plutosky: close_stream failed: %s", error.what());
@@ -1122,7 +1128,7 @@ void SoapyPlutoSky::startDaemonStream(PlutoSkyStream *stream, const bool timed,
     stream->startedTicks.store(known ? static_cast<uint64_t>(boardTicks) : 0);
     stream->startedHostNs.store(steadyNs());
     stream->failed.store(false);
-    control_->startStream(stream->streamId, timed, atTicks);
+    control_->startStream(stream->session, stream->streamId, timed, atTicks);
     stream->stopFailed = false;
     stream->running = true;
     std::lock_guard<std::mutex> lock(stream->statusMutex);
@@ -1137,13 +1143,15 @@ void SoapyPlutoSky::startDaemonStream(PlutoSkyStream *stream, const bool timed,
 
 void SoapyPlutoSky::stopDaemonStream(PlutoSkyStream *stream)
 {
-    if (stream->sessionLost.load() || (!stream->running && !stream->stopFailed)) return;
+    // A stream ends with its session, and the client knows of that before the stream.
+    if (!control_->sessionOpen(stream->session)) return;
+    if (!stream->running && !stream->stopFailed) return;
     std::exception_ptr muteError;
     if (stream->direction == SOAPY_SDR_TX)
     {
         for (const auto channel : stream->channels)
         {
-            try { setTxEnabled(channel, false); }
+            try { setTxEnabled(*stream, channel, false); }
             catch (...) { muteError = std::current_exception(); }
         }
     }
@@ -1153,9 +1161,10 @@ void SoapyPlutoSky::stopDaemonStream(PlutoSkyStream *stream)
     const bool repeated = stream->stopFailed.exchange(true);
     try
     {
-        control_->stopStream(stream->streamId);
+        control_->stopStream(stream->session, stream->streamId);
         stream->stopFailed = false;
     }
+    catch (const SessionLostError &) { return; }
     catch (const std::exception &error)
     {
         if (!repeated) throw;
@@ -1389,10 +1398,7 @@ int SoapyPlutoSky::startStream(SoapySDR::Stream *handle, const int flags,
                                const bool ownsWriter)
 {
     PlutoSkyStream *stream = reinterpret_cast<PlutoSkyStream *>(handle);
-    if (stream->sessionLost.load() || control_->sessionLost())
-    {
-        throw std::runtime_error("plutosky: the control session was lost; close and reopen the stream");
-    }
+    if (!control_->sessionOpen(stream->session)) throw SessionLostError();
     std::lock_guard<std::mutex> starting(startMutex_);
     // SoapyUHD activates the stream for every burst, and a request for each makes
     // short ones late. The board refuses another rate while the stream runs.
@@ -1483,7 +1489,7 @@ int SoapyPlutoSky::startStream(SoapySDR::Stream *handle, const int flags,
             startDaemonStream(stream, startTimed, ticks);
             try
             {
-                for (const auto channel : stream->channels) setTxEnabled(channel, true);
+                for (const auto channel : stream->channels) setTxEnabled(*stream, channel, true);
             }
             catch (...)
             {
