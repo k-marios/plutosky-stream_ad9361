@@ -137,8 +137,9 @@ The tests run in `gateware/` with the virtual environment from above and need no
 | `test_rate_filter`, `test_rate_filter_verilog` | The filters against an integer model, also as generated Verilog |
 | `test_ad9361_2r2t`, `test_prbs_word`, `test_rfic_stream` | The PHY with its pins, the test pattern, words of the PHY to samples |
 | `test_axi_hp_master`, `test_fifo`, `test_csr_bridge`, `test_timebase`, `test_tx_mux` | Single blocks |
-| `test_clock_supervisor`, `test_ps7_config`, `test_cdc_constraints`, `test_soc_resets`, `test_platform_io` | Clocks, constraints, resets and I/O standards |
+| `test_clock_supervisor`, `test_clock_supervisor_verilog` | The measured clock rate, when the radio's clock domain is released and held, also at the slowest rates and with noise |
+| `test_ps7_config`, `test_cdc_constraints`, `test_soc_resets`, `test_platform_io` | Clocks, constraints, resets and I/O standards |
 
-The times are for one process on a laptop. `test_ad9361_2r2t` and
-`test_rate_filter_verilog` need Icarus Verilog (`sudo apt install iverilog`) and are
-skipped without it.
+The times are for one process on a laptop. `test_ad9361_2r2t`,
+`test_rate_filter_verilog` and `test_clock_supervisor_verilog` need Icarus Verilog
+(`sudo apt install iverilog`) and are skipped without it.

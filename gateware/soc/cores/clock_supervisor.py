@@ -135,7 +135,10 @@ class ClockSupervisor(LiteXModule):
         delta = Signal(ACT_BITS)
         rate_value = delta
         if rate_scale is not None:
-            rate_value = (delta * rate_scale) >> RATE_SCALE_BITS
+            # Verilog would cut a product inside the expression to 24 bits.
+            scaled = Signal(ACT_BITS + bits_for(rate_scale))
+            self.comb += scaled.eq(delta * rate_scale)
+            rate_value = scaled >> RATE_SCALE_BITS
         self.comb += delta.eq(bin_now - prev)
         self.sync += [
             act_s_d.eq(act_s),

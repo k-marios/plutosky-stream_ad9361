@@ -1,4 +1,4 @@
-"""The clock supervisor's rate window follows the system clock."""
+"""The clock supervisor's reset values, and its rate window at other system clocks."""
 
 import pytest
 from migen import ClockDomain, Module, run_simulation
@@ -39,6 +39,13 @@ def test_the_rate_window_is_one_millisecond_of_the_system_clock():
         ClockSupervisor(clk_freq=0)
     with pytest.raises(ValueError):
         ClockSupervisor(clk_freq=50e6, window_cycles=1)
+
+
+def test_the_supervisor_is_on_from_the_start():
+    # The daemon never turns it on, so the register's reset value decides.
+    dut = ClockSupervisor()
+    assert dut._supervisor_enable.storage.reset.value == 1
+    assert dut._force_hold.storage.reset.value == 0
 
 
 @pytest.mark.parametrize("clk_freq,sys_period_ns,rfic_period_ns,expected_khz", [
